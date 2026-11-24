@@ -1,5 +1,5 @@
 import { assertClientRepresentableResponseEvent } from "../shared/client-opaque-state.ts"
-import { TranslatorValidationError } from '../errors.ts'
+import { chatReasoningCarrier, reasoningItemState, type ChatReasoningDetail, type ReasoningItemState } from './reasoning-details.ts'
 /**
  * Streaming translator: Responses SSE upstream → Chat Completions SSE client.
  *
@@ -26,6 +26,7 @@ import { TranslatorValidationError } from '../errors.ts'
 interface ChatChoiceDelta {
   reasoning_text?: string
   reasoning_opaque?: string
+  reasoning_details?: ChatReasoningDetail[]
   role?: 'assistant'
   content?: string
   refusal?: string
@@ -97,6 +98,7 @@ interface ResponsesEvent {
   output_index?: number
   item?: {
     type?: string
+    id?: string
     call_id?: string
     name?: string
     arguments?: string
@@ -187,8 +189,7 @@ export async function* translateResponsesToChatSSE(
   let model = ''
   let created = Math.floor(Date.now() / 1000)
   let sawToolCall = false
-  let reasoningBlocks = 0
-  let hasOpaqueReasoning = false
+  const reasoningItems: ReasoningItemState[] = []
   const emittedReasoning = new Set<number>()
   let finish: string | null = null
   let started = false
@@ -247,10 +248,9 @@ export async function* translateResponsesToChatSSE(
     }
     if (ev.type === 'response.output_item.done' && ev.item?.type === 'reasoning') {
       emittedReasoning.add(ev.output_index ?? 0)
-      reasoningBlocks++
-      hasOpaqueReasoning ||= typeof ev.item.encrypted_content === 'string'
-      if (reasoningBlocks > 1 && hasOpaqueReasoning) throw new TranslatorValidationError('Multiple signed reasoning blocks cannot be represented by Chat.', 'output')
-      yield makeChunk(id, model, created, { reasoning_text: (ev.item.summary ?? []).map(part => part.text ?? '').join(''), ...(typeof ev.item.encrypted_content === 'string' ? { reasoning_opaque: ev.item.encrypted_content } : {}) })
+      const item = reasoningItemState(ev.item)
+      reasoningItems.push(item)
+      yield makeChunk(id, model, created, { reasoning_text: item.text })
       continue
     }
     if (ev.type === 'response.output_item.done' && ev.item?.type === 'web_search_call') {
@@ -271,11 +271,14 @@ export async function* translateResponsesToChatSSE(
     if (ev.type === 'response.completed' || ev.type === 'response.incomplete') {
       for (const [index, item] of (ev.response?.output ?? []).entries()) {
         if (item.type !== 'reasoning' || emittedReasoning.has(index)) continue
-        reasoningBlocks++
-        hasOpaqueReasoning ||= typeof item.encrypted_content === 'string'
-        if (reasoningBlocks > 1 && hasOpaqueReasoning) throw new TranslatorValidationError('Multiple signed reasoning blocks cannot be represented by Chat.', 'output')
-        yield makeChunk(id, model, created, { reasoning_text: (item.summary ?? []).map(part => part.text ?? '').join(''), ...(typeof item.encrypted_content === 'string' ? { reasoning_opaque: item.encrypted_content } : {}) })
+        const state = reasoningItemState(item)
+        reasoningItems.push(state)
+        yield makeChunk(id, model, created, { reasoning_text: state.text })
       }
+      // One carrier for every signed item, once the response is complete: a
+      // raw reasoning_opaque for a single item, reasoning_details for several.
+      const carrier = chatReasoningCarrier(reasoningItems)
+      if (carrier) yield makeChunk(id, model, created, carrier)
       const reason = ev.response?.incomplete_details?.reason
       if (reason === 'max_output_tokens') finish = 'length'
       else if (sawToolCall) finish = 'tool_calls'

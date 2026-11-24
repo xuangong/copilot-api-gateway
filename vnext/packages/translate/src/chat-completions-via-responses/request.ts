@@ -24,6 +24,7 @@ import { chatResponseFormatToText, copySharedOpenAISettings } from '../shared/pa
 import type { ChatPayload } from '@vibe-llm/protocols/chat'
 import type { ResponsesPayload } from '@vibe-llm/protocols/responses'
 import { chatReasoningText } from '../shared/chat-reasoning-text.ts'
+import { reasoningGroupsFromDetails } from './reasoning-details.ts'
 
 export interface TranslateChatToResponsesOptions {
   fallbackMaxOutputTokens?: number
@@ -89,8 +90,13 @@ function translateInput(messages: ChatMessage[]): ResponsesInputItem[] {
     }
     if (m.role === 'assistant') {
       const am = m as ChatMessage & { refusal?: string | null; tool_calls?: Array<{ id: string; function: { name: string; arguments?: string } }> }
+      // Several signed items arrive as reasoning_details (see reasoning-details.ts);
+      // their joined reasoning_text is then only the visible companion.
+      const detailGroups = reasoningGroupsFromDetails((am as { reasoning_details?: unknown }).reasoning_details)
       const reasoning = chatReasoningText(am)
-      if (reasoning !== undefined || typeof am.reasoning_opaque === 'string') out.push({ ...(typeof am.reasoning_opaque === 'string' ? { encrypted_content: am.reasoning_opaque } : {}), type: 'reasoning', id: `rs_${crypto.randomUUID().replaceAll('-', '')}`, summary: [{ type: 'summary_text', text: reasoning ?? '' }] })
+      if (detailGroups) {
+        for (const group of detailGroups) out.push({ ...(group.encrypted !== undefined ? { encrypted_content: group.encrypted } : {}), type: 'reasoning', id: `rs_${crypto.randomUUID().replaceAll('-', '')}`, summary: group.summary.map(text => ({ type: 'summary_text' as const, text })) })
+      } else if (reasoning !== undefined || typeof am.reasoning_opaque === 'string') out.push({ ...(typeof am.reasoning_opaque === 'string' ? { encrypted_content: am.reasoning_opaque } : {}), type: 'reasoning', id: `rs_${crypto.randomUUID().replaceAll('-', '')}`, summary: [{ type: 'summary_text', text: reasoning ?? '' }] })
       const content: Array<{ type: string; text?: string; refusal?: string }> = []
       if (typeof am.content === 'string' && am.content.length > 0) content.push({ type: 'output_text', text: am.content })
       let hasRefusalPart = false

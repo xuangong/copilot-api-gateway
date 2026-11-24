@@ -5,6 +5,8 @@ import { analyzeAffinityRequest } from "../../src/shared/affinity/analysis.ts"
 import { AffinityEgress } from "../../src/shared/affinity/egress.ts"
 import type { AffinityExecutionState } from "../../src/data-plane/shared/affinity-request.ts"
 import type { AffinityExecutionTarget } from "@vibe-llm/provider-llm"
+import { translateChatToResponses, translateResponsesToChatBody, translateResponsesToChatSSE } from "@vibe-llm/translate/chat-completions-via-responses"
+import { reassembleChatCompletions } from "../../src/data-plane/chat-flow/chat-completions/events/reassemble.ts"
 
 const target: AffinityExecutionTarget = { provider: "custom", upstreamId: "up", upstreamIncarnation: "inc", credentialSubject: "subject", credentialRevision: "rev", model: "executed" }
 const codec = new AffinityCodec({ ownerId: "owner", apiKeyId: "key", version: 1, keyId: "kid", secret: new Uint8Array(32).fill(3) })
@@ -87,6 +89,36 @@ test("Chat egress wraps encrypted reasoning_details data in streams and bodies",
   expect(String(body.choices[0].message.reasoning_details[1].data)).toStartWith("vnextAffinityV1A")
   const analysis = await analyzeAffinityRequest("chat_completions", { messages: [body.choices[0].message] }, codec)
   expect(analysis.materialize(target).messages[0].reasoning_details).toEqual(details)
+})
+
+// gpt-6-luna returns several signed reasoning items per response; Chat carries
+// them as reasoning_details (translate/chat-completions-via-responses). The
+// full trip must wrap each item on egress and rebuild every raw item on ingress.
+test("several Responses reasoning items survive the Chat affinity round trip", async () => {
+  const items = [
+    { type: "reasoning", id: "rs_a", summary: [], encrypted_content: "enc-a" },
+    { type: "reasoning", id: "rs_b", summary: [{ type: "summary_text", text: "thought" }], encrypted_content: "enc-b" },
+  ]
+  const output = [...items, { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] }]
+  const streamed = await collect(new AffinityEgress(await state()).chat((async function* () {
+    for await (const chunk of translateResponsesToChatSSE((async function* () {
+      yield { type: "response.created", response: { id: "r", model: "m" } }
+      for (const [output_index, item] of items.entries()) yield { type: "response.output_item.done", output_index, item }
+      yield { type: "response.output_text.delta", delta: "answer" }
+      yield { type: "response.completed", response: { id: "r", output } }
+    })())) yield eventFrame(chunk)
+  })()))
+  const body = await new AffinityEgress(await state()).body("chat_completions", translateResponsesToChatBody({ id: "r", output }))
+  const messages = [
+    (await reassembleChatCompletions((async function* () { for (const frame of streamed) if (frame.type === "event") yield frame.event as never })())).choices[0]!.message,
+    body.choices[0].message,
+  ]
+  for (const message of messages) {
+    expect(JSON.stringify(message)).not.toContain("enc-")
+    const plan = await analyzeAffinityRequest("chat_completions", { messages: [{ role: "user", content: "q" }, message, { role: "user", content: "next" }] }, codec)
+    const input = translateChatToResponses({ model: "m", ...plan.materialize(target) } as never).target.input as Array<Record<string, unknown>>
+    expect(input.filter(item => item.type === "reasoning").map(item => item.encrypted_content)).toEqual(["enc-a", "enc-b"])
+  }
 })
 
 test("Messages rejects oversized accumulation and never leaks incomplete raw signature", async () => {

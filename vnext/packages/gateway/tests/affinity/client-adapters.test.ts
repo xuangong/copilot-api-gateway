@@ -279,7 +279,10 @@ test("Chat/Gemini preserve tool business JSON named program_output", async () =>
 test("Responses terminal-only opaque reasoning is retained in both Chat and Gemini source events", async () => {
   const terminal = { type: "response.completed", response: { output: [{ type: "reasoning", summary: [{ text: " \n " }], encrypted_content: "opaque" }] } }
   const chat = await Array.fromAsync(translateResponsesToChatSSE(values([terminal])))
-  expect(chat.flatMap(event => event.choices.map(choice => choice.delta))).toContainEqual({ reasoning_text: " \n ", reasoning_opaque: "opaque" })
+  // Text streams per item; the single carrier follows once the response is complete.
+  const deltas = chat.flatMap(event => event.choices.map(choice => choice.delta))
+  expect(deltas).toContainEqual({ reasoning_text: " \n " })
+  expect(deltas).toContainEqual({ reasoning_opaque: "opaque" })
   const gemini = await Array.fromAsync(translateResponsesToGeminiEvents(values([terminal])))
   expect(gemini.flatMap(event => "candidates" in event ? event.candidates?.flatMap(candidate => candidate.content?.parts ?? []) ?? [] : [])).toContainEqual({ text: " \n ", thought: true, thoughtSignature: "opaque" })
 })
