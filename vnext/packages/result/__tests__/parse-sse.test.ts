@@ -151,3 +151,25 @@ for (const preAborted of [false, true]) {
     })
   }
 }
+
+// A consumer that stops at `data: [DONE]` returns before the transport reports
+// EOF. Cancelling the still-open body is cleanup: when that cancellation
+// rejects (an aborted fetch body does), the completed stream must not fail.
+test("SSE early return survives a rejecting reader cancellation", async () => {
+  let cancellations = 0
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode('data:first\n\ndata: [DONE]\n\n')) },
+    cancel() {
+      cancellations++
+      return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'))
+    },
+  })
+  const seen: string[] = []
+  for await (const frame of parseSSEStream(stream)) {
+    seen.push(frame.data)
+    if (frame.data === '[DONE]') break
+  }
+  expect(seen).toEqual(['first', '[DONE]'])
+  expect(cancellations).toBe(1)
+  expect(stream.locked).toBe(false)
+})

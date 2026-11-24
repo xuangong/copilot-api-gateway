@@ -108,8 +108,10 @@ export const parseSSEStream = async function* (
     try {
       // Abort must not depend on a transport's unbounded cancellation cleanup.
       // cancelReader observes rejection even when we detach from its promise.
+      // A consumer that stops at [DONE] returns before EOF; a rejecting cancel
+      // of that still-open body is cleanup and must not fail the stream.
       if (signal?.aborted) void cancelReader(signal.reason)
-      else await (cancelPromise ?? reader.cancel())
+      else await cancelReader()
     } finally { reader.releaseLock() }
   }
 }
