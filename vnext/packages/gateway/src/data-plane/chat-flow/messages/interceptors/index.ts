@@ -1,3 +1,4 @@
+import { withRootToolSchemaEnveloped } from './with-root-tool-schema-enveloped'
 import type { MessagesInterceptor } from './types'
 import { withBillingAttributionStripped } from './with-billing-attribution-stripped'
 import { withContextWindowErrorRewritten } from './with-context-window-error-rewritten'
@@ -56,4 +57,7 @@ export const messagesInterceptors: readonly MessagesInterceptor[] = [
   withEmptyToolsToolChoiceNone,
   withRoleCompatibilityApplied,
   withReasoningDisabledOnForcedToolChoice,
+  // Innermost: every upstream call (including each web-search shim round) sends
+  // enveloped root-union tool schemas, and every layer above sees unwrapped calls.
+  withRootToolSchemaEnveloped,
 ]
