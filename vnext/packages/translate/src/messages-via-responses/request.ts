@@ -10,11 +10,13 @@
  * synthesized. Server-side `web_search` is mapped to the Responses hosted
  * tool; custom tools become Responses functions with `strict: false`.
  */
+import { messagesParallelToolCalls, messagesServiceTier } from '../shared/passthrough-settings.ts'
 import type { MessagesPayload } from '@vibe-llm/protocols/messages'
 import { effortFromMessages } from '../shared/messages-reasoning-effort.ts'
 import type { ResponsesPayload } from '@vibe-llm/protocols/responses'
 import { TranslatorValidationError } from '../errors.ts'
 import { assertForcedToolDeclared } from '../shared/messages-tool-choice.ts'
+import { documentPieces, type DocumentPiece } from '../shared/anthropic-document.ts'
 
 interface AnthropicTextBlock { type: 'text'; text: string }
 interface AnthropicImageBlock {
@@ -49,7 +51,7 @@ type ResponseInputItem =
   | { type: "reasoning"; summary: Array<{ type: "summary_text"; text: string }>; encrypted_content: string }
   | { type: 'message'; role: 'user' | 'assistant' | 'system'; content: string | Array<Record<string, unknown>> }
   | { type: 'function_call'; call_id: string; name: string; arguments: string }
-  | { type: 'function_call_output'; call_id: string; output: string }
+  | { type: 'function_call_output'; call_id: string; output: string | PendingContent[] }
 
 type ResponseTool =
   | { type: 'web_search' }
@@ -71,8 +73,16 @@ function flushPending(
   pending.length = 0
 }
 
-function userContent(block: ContentBlock): PendingContent | null {
-  if (block.type === 'text') return { type: 'input_text', text: block.text }
+function responsesPiece(piece: DocumentPiece): PendingContent {
+  if (piece.kind === 'text') return { type: 'input_text', text: piece.text }
+  if (piece.kind === 'image') return { type: 'input_image', image_url: piece.url, detail: 'auto' }
+  return piece.dataUrl !== undefined
+    ? { type: 'input_file', filename: piece.filename, file_data: piece.dataUrl }
+    : { type: 'input_file', file_url: piece.url }
+}
+
+function userContent(block: ContentBlock): PendingContent[] {
+  if (block.type === 'text') return [{ type: 'input_text', text: block.text }]
   if (block.type === 'image') {
     const src = block.source
     const url = src.type === 'base64' && src.media_type && src.data
@@ -80,22 +90,27 @@ function userContent(block: ContentBlock): PendingContent | null {
       : src.url
     // Responses carries the url in `image_url`, not `text`. Dropping a source
     // we can't render beats emitting a block the upstream will 400 on.
-    if (!url) return null
-    return { type: 'input_image', image_url: url, detail: 'auto' }
+    if (!url) return []
+    return [{ type: 'input_image', image_url: url, detail: 'auto' }]
   }
-  return null
+  // A PDF or text document becomes `input_file` / text parts instead of vanishing.
+  if ((block as { type: string }).type === 'document') return documentPieces(block as unknown as Record<string, unknown>).map(responsesPiece)
+  return []
 }
 
-function toolResultOutput(content: AnthropicToolResultBlock['content']): string {
+// Responses tool output admits text, images and files, so a tool result that
+// carries an image or PDF (Claude Code's Read on a screenshot or PDF) stays
+// structured instead of becoming a stringified base64 blob the model cannot see.
+function toolResultOutput(content: AnthropicToolResultBlock['content']): string | PendingContent[] {
   if (content === undefined) return ''
   if (typeof content === 'string') return content
   const allText = content.every((b): b is { type: 'text'; text?: string } => b.type === 'text')
   if (allText) return content.map((b) => b.text ?? '').join('\n\n')
-  try {
-    return JSON.stringify(content)
-  } catch {
-    return ''
-  }
+  return content.flatMap((b): PendingContent[] => {
+    if (b.type === 'text') return [{ type: 'input_text', text: (b as { text?: string }).text ?? '' }]
+    if (b.type === 'image' || b.type === 'document') return userContent(b as unknown as ContentBlock)
+    try { return [{ type: 'input_text', text: JSON.stringify(b) }] } catch { return [] }
+  })
 }
 
 function functionCall(block: AnthropicToolUseBlock): ResponseInputItem {
@@ -132,8 +147,7 @@ function translateUserMessage(message: MessageLike): ResponseInputItem[] {
       })
       continue
     }
-    const c = userContent(block)
-    if (c) pending.push(c)
+    pending.push(...userContent(block))
   }
   flushPending(pending, out, 'user')
   return out
@@ -325,6 +339,11 @@ export function translateMessagesToResponses(payload: MessagesPayload): Messages
   }
   if (effort !== undefined) target.reasoning = { effort }
   if (text) target.text = text
+  const settings = payload as unknown as Record<string, unknown>
+  const serviceTier = messagesServiceTier(settings)
+  if (serviceTier !== undefined) target.service_tier = serviceTier
+  const parallel = messagesParallelToolCalls(settings)
+  if (parallel !== undefined && target.tools !== undefined) target.parallel_tool_calls = parallel
 
   return { target: target as unknown as ResponsesPayload }
 }

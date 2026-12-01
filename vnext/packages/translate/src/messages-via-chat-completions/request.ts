@@ -13,6 +13,8 @@ import type { MessagesPayload } from '@vibe-llm/protocols/messages'
 import { effortFromMessages } from '../shared/messages-reasoning-effort.ts'
 import { TranslatorValidationError } from '../errors.ts'
 import { assertForcedToolDeclared } from '../shared/messages-tool-choice.ts'
+import { documentPieces, type DocumentPiece } from '../shared/anthropic-document.ts'
+import { messagesParallelToolCalls, messagesServiceTier } from '../shared/passthrough-settings.ts'
 
 type ChatMessage = ChatPayload['messages'][number]
 
@@ -49,20 +51,24 @@ function imageBlockToChatPart(block: AnthropicImageBlock): { type: 'image_url'; 
   return null
 }
 
-function toChatUserContent(content: string | ContentBlock[]): string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> {
+function toChatUserContent(content: string | ContentBlock[]): string | ChatUserPart[] {
   if (typeof content === 'string') return content
   const blocks = (content as Array<{ type?: string; text?: string }>) ?? []
-  const hasImage = blocks.some((b) => b.type === 'image')
+  const hasImage = blocks.some((b) => b.type === 'image' || b.type === 'document')
   if (!hasImage) {
     return blocks
       .filter((b): b is AnthropicTextBlock => b.type === 'text')
       .map((b) => b.text)
       .join('\n\n')
   }
-  const parts: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> = []
+  const parts: ChatUserPart[] = []
   for (const block of blocks as ContentBlock[]) {
     if (isText(block)) {
       parts.push({ type: 'text', text: block.text })
+      continue
+    }
+    if ((block as { type?: string }).type === 'document') {
+      parts.push(...documentPieces(block as unknown as Record<string, unknown>).map(chatPiece))
       continue
     }
     if (!isImage(block)) continue
@@ -72,24 +78,42 @@ function toChatUserContent(content: string | ContentBlock[]): string | Array<{ t
   return parts
 }
 
-function toChatToolResultContent(content: AnthropicToolResultBlock['content']): string {
-  if (typeof content === 'string') return content
-  if (!content) return ''
-  if (Array.isArray(content)) {
-    const blocks = content as Array<{ type?: string; text?: string }>
-    if (blocks.every((b) => b.type === 'text')) {
-      return blocks.map((b) => b.text ?? '').join('\n\n')
-    }
-    try {
-      return JSON.stringify(content)
-    } catch {
-      return ''
-    }
+type ChatUserPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } }
+  | { type: 'file'; file: { filename: string; file_data: string } }
+
+function chatPiece(piece: DocumentPiece): ChatUserPart {
+  if (piece.kind === 'text') return { type: 'text', text: piece.text }
+  if (piece.kind === 'image') return { type: 'image_url', image_url: { url: piece.url } }
+  // Chat file parts carry bytes, not URLs; a URL document is named instead.
+  return piece.dataUrl !== undefined
+    ? { type: 'file', file: { filename: piece.filename, file_data: piece.dataUrl } }
+    : { type: 'text', text: `Document: ${piece.url ?? ''}` }
+}
+
+/**
+ * Chat `tool` messages carry text only. A tool result's images and documents
+ * (Claude Code's Read on a screenshot or PDF) are lifted into a user message
+ * after the tool messages instead of becoming a stringified base64 blob the
+ * model cannot see. Same projection as Responses → Chat.
+ */
+function toChatToolResultContent(toolUseId: string, content: AnthropicToolResultBlock['content']): { content: string; lifted: ChatUserPart[] } {
+  if (typeof content === 'string') return { content, lifted: [] }
+  if (!Array.isArray(content)) return { content: '', lifted: [] }
+  const texts: string[] = []
+  const lifted: ChatUserPart[] = []
+  for (const block of content as Array<{ type?: string; text?: string }>) {
+    if (block.type === 'text') texts.push(block.text ?? '')
+    else if (block.type === 'image') { const part = imageBlockToChatPart(block as AnthropicImageBlock); if (part) lifted.push(part) }
+    else if (block.type === 'document') lifted.push(...documentPieces(block as Record<string, unknown>).map(chatPiece))
+    else { try { texts.push(JSON.stringify(block)) } catch { /* unrepresentable block */ } }
   }
-  try {
-    return JSON.stringify(content)
-  } catch {
-    return ''
+  const text = texts.join('\n\n')
+  if (lifted.length === 0) return { content: text, lifted }
+  return {
+    content: text || 'Attachment output is in the following user message.',
+    lifted: [{ type: 'text', text: `Attachment output from tool call ${toolUseId}:` }, ...lifted],
   }
 }
 
@@ -129,20 +153,31 @@ function translateUserMessage(role: 'user', content: string | ContentBlock[]): C
   if (!Array.isArray(content)) return [{ role, content: toChatUserContent(content) } as ChatMessage]
   const out: ChatMessage[] = []
   const pending: ContentBlock[] = []
+  const attachments: ChatUserPart[] = []
   const flush = () => {
     if (pending.length === 0) return
     out.push({ role: 'user', content: toChatUserContent(pending) } as ChatMessage)
     pending.length = 0
   }
+  // Lifted tool attachments follow the run of tool messages they belong to.
+  const flushAttachments = () => {
+    if (attachments.length === 0) return
+    out.push({ role: 'user', content: [...attachments] } as ChatMessage)
+    attachments.length = 0
+  }
   for (const block of content) {
     if (block.type !== 'tool_result') {
+      flushAttachments()
       pending.push(block)
       continue
     }
     flush()
     const tr = block as AnthropicToolResultBlock
-    out.push({ role: 'tool', tool_call_id: tr.tool_use_id, content: toChatToolResultContent(tr.content) } as ChatMessage)
+    const projected = toChatToolResultContent(tr.tool_use_id, tr.content)
+    out.push({ role: 'tool', tool_call_id: tr.tool_use_id, content: projected.content } as ChatMessage)
+    attachments.push(...projected.lifted)
   }
+  flushAttachments()
   flush()
   return out
 }
@@ -265,5 +300,10 @@ export function translateMessagesToChat(payload: MessagesPayload): ChatPayload {
   if (tools) out.tools = tools
   const toolChoice = translateToolChoice(ext.tool_choice, tools, payload.tools)
   if (toolChoice !== undefined) out.tool_choice = toolChoice
+  const settings = payload as unknown as Record<string, unknown>
+  const serviceTier = messagesServiceTier(settings)
+  if (serviceTier !== undefined) out.service_tier = serviceTier
+  const parallel = messagesParallelToolCalls(settings)
+  if (parallel !== undefined && tools) out.parallel_tool_calls = parallel
   return out as unknown as ChatPayload
 }
