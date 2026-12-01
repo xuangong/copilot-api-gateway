@@ -67,9 +67,9 @@ test("three independent SQLite keys replay native state through Copilot HTTP exe
     const item = await stampAffinityItem("responses", { type: "compaction", encrypted_content: "native-exact-bytes" }, target, codec)
     const origin = await stampAffinityOrigin("responses", { type: "reasoning", summary: [] }, target, codec)
     history = [origin, item]
-    expect(item.encrypted_content).toStartWith("vnext-affinity:3:")
-    expect(origin.encrypted_content).toStartWith("vnext-affinity:4:")
-    expect(JSON.stringify(destination.sent)).not.toContain("vnext-affinity:")
+    expect(item.encrypted_content).toStartWith("vnextAffinityV3A")
+    expect(origin.encrypted_content).toStartWith("vnextAffinityV4A")
+    expect(JSON.stringify(destination.sent)).not.toContain("vnextAffinityV")
   }
   expect(sites[1]?.sent).toMatchObject([{ model: model.id, input: [{ type: "compaction", encrypted_content: "native-exact-bytes" }] }])
   const destination = sites[1]

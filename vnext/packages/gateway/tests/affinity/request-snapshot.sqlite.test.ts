@@ -111,7 +111,7 @@ test("candidate mutations and exact-degraded-exact attempts preserve the private
   expect(retry.extra).toEqual({ text: "original" })
   expect(retry.model).toBe("model")
   const carrierCopy = state.analysis.cloneSource().input as Array<Record<string, unknown>>
-  expect(carrierCopy[0]?.encrypted_content).toStartWith("vnext-affinity:1:")
+  expect(carrierCopy[0]?.encrypted_content).toStartWith("vnextAffinityV1A")
 })
 
 test("owned markers authenticate before any candidate preparation", async () => {
@@ -134,5 +134,5 @@ test("execution-only egress observes later identity and plaintext compaction reg
     { id: "native", type: "reasoning", encrypted_content: "opaque" },
   ] })
   expect(result.output[0]?.encrypted_content).toBe("summary")
-  expect(result.output[1]?.encrypted_content).toStartWith("vnext-affinity:1:")
+  expect(result.output[1]?.encrypted_content).toStartWith("vnextAffinityV1A")
 })

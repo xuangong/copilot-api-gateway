@@ -22,7 +22,7 @@ test("Responses finalized carrier is identical in done/terminal and binds the cl
   const done = await egress.responseEvent({ type: "response.output_item.done", output_index: 0, item })
   const terminal = await egress.responseEvent({ type: "response.completed", response: { output: [{ ...item, encrypted_content: "conflict", summary: [] }] } })
   expect(terminal.response.output[0]).toEqual(done.item)
-  expect(done.item.encrypted_content).toStartWith("vnext-affinity:1:")
+  expect(done.item.encrypted_content).toStartWith("vnextAffinityV1A")
   const analysis = await analyzeAffinityRequest("responses", { input: [terminal.response.output[0]] }, codec)
   expect(analysis.materialize(target).input).toEqual([item])
 })
@@ -34,7 +34,7 @@ test("only a request-registered plaintext compaction avoids native signing", asy
   const egress = new AffinityEgress(affinity)
   const result = await egress.body("responses", { output: [own, { ...own, id: "foreign" }] })
   expect(result.output[0]).toEqual(own)
-  expect(result.output[1]?.encrypted_content).toStartWith("vnext-affinity:1:")
+  expect(result.output[1]?.encrypted_content).toStartWith("vnextAffinityV1A")
 })
 
 test("Messages accumulates all signature fragments and complete whitespace before stop", async () => {
@@ -49,7 +49,7 @@ test("Messages accumulates all signature fragments and complete whitespace befor
   expect(events).toHaveLength(4)
   expect(events[0]).toEqual({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: " " } })
   const delta = events[2]?.delta as { signature?: string }
-  expect(delta.signature).toStartWith("vnext-affinity:1:")
+  expect(delta.signature).toStartWith("vnextAffinityV1A")
   const analysis = await analyzeAffinityRequest("messages", { messages: [{ role: "assistant", content: [{ type: "thinking", thinking: " thought\n", signature: delta.signature }] }] }, codec)
   expect(analysis.materialize(target).messages).toEqual([{ role: "assistant", content: [{ type: "thinking", thinking: " thought\n", signature: "raw-signature" }] }])
   expect(events[3]?.type).toBe("content_block_stop")
@@ -67,7 +67,7 @@ test("Messages initial empty signature without a delta round-trips as an empty s
   ])))
   const events = out.flatMap(frame => frame.type === "event" ? [frame.event] : [])
   const delta = events.find(event => event.type === "content_block_delta" && (event.delta as { type?: string }).type === "signature_delta")?.delta as { signature?: string } | undefined
-  expect(delta?.signature).toStartWith("vnext-affinity:1:")
+  expect(delta?.signature).toStartWith("vnextAffinityV1A")
   const analysis = await analyzeAffinityRequest("messages", { messages: [{ role: "assistant", content: [{ type: "thinking", thinking: "visible", signature: delta?.signature }] }] }, codec)
   expect(analysis.materialize(target).messages).toEqual([{ role: "assistant", content: [{ type: "thinking", thinking: "visible", signature: "" }] }])
 })
@@ -81,10 +81,10 @@ test("Chat egress wraps encrypted reasoning_details data in streams and bodies",
   const delta = (out[0] as { event: { choices: Array<{ delta: { reasoning_details: Array<Record<string, unknown>> } }> } }).event.choices[0]!.delta
   expect(delta.reasoning_details[0]).toEqual(details[0])
   expect(delta.reasoning_details[1]).toMatchObject({ type: "reasoning.encrypted", vendor: "kept" })
-  expect(String(delta.reasoning_details[1]!.data)).toStartWith("vnext-affinity:1:")
+  expect(String(delta.reasoning_details[1]!.data)).toStartWith("vnextAffinityV1A")
   const body = await new AffinityEgress(await state()).body("chat_completions", { choices: [{ index: 0, message: { role: "assistant", content: "a", reasoning_details: details } }] })
   expect(body.choices[0].message.reasoning_details[0]).toEqual(details[0])
-  expect(String(body.choices[0].message.reasoning_details[1].data)).toStartWith("vnext-affinity:1:")
+  expect(String(body.choices[0].message.reasoning_details[1].data)).toStartWith("vnextAffinityV1A")
   const analysis = await analyzeAffinityRequest("chat_completions", { messages: [body.choices[0].message] }, codec)
   expect(analysis.materialize(target).messages[0].reasoning_details).toEqual(details)
 })

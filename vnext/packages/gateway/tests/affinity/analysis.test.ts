@@ -29,7 +29,7 @@ test("Chat encrypted reasoning_details follow affinity: same upstream restores, 
   const encrypted = { type: "reasoning.encrypted", data: "upstream-encrypted", format: "native" }
   const message = { role: "assistant", content: "answer", reasoning_details: [summary, encrypted] }
   const stamped = await stampAffinityItem("chat_completions", message, target, codec)
-  expect(stamped.reasoning_details).toEqual([summary, { ...encrypted, data: expect.stringMatching(/^vnext-affinity:/) }])
+  expect(stamped.reasoning_details).toEqual([summary, { ...encrypted, data: expect.stringMatching(/^vnextAffinityV/) }])
   const plan = await analyzeAffinityRequest("chat_completions", { messages: [{ role: "user", content: "q" }, stamped] }, codec)
   expect(plan.hasOwned).toBe(true)
   expect(plan.classify(target)).toBe("exact")

@@ -3,7 +3,7 @@ import { chatReasoningText } from "@vibe-llm/translate/shared/chat-reasoning-tex
 import { decodeOpaqueValue, splitOpaqueTrailer } from "@vibe-llm/protocols/common"
 import { affinityTargetMatch, parseAffinityExecutionTarget } from "@vibe-llm/provider-llm"
 import type { AffinityExecutionTarget } from "@vibe-llm/provider-llm"
-import { AFFINITY_MARKER, MAX_AFFINITY_WIRE_CHARS, MAX_AFFINITY_PAYLOAD_BYTES, InvalidAffinityStateError } from "./carrier.ts"
+import { affinityFrame, hasAffinityVersion, isAffinityMarked, MAX_AFFINITY_WIRE_CHARS, MAX_AFFINITY_PAYLOAD_BYTES, InvalidAffinityStateError } from "./carrier.ts"
 import type { AffinityCodec, AffinityField, DecodedAffinity } from "./carrier.ts"
 import { affinityOriginSlot } from "./origin-anchor.ts"
 
@@ -60,7 +60,7 @@ export async function stampChatReasoningDetails(details: readonly unknown[], tar
 }
 
 function slots(protocol: AffinityProtocol, item: JsonObject, carried = true): Slot[] {
-  const origin = (key: string) => carried && typeof item[key] === "string" && (item[key].startsWith(`${AFFINITY_MARKER}2:`) || item[key].startsWith(`${AFFINITY_MARKER}4:`))
+  const origin = (key: string) => carried && typeof item[key] === "string" && hasAffinityVersion(item[key], [2, 4])
   if (protocol === "chat_completions") return typeof item.reasoning_opaque === "string"
     ? [{ key: "reasoning_opaque", field: { domain: "chat_completions/reasoning/reasoning_opaque", ...(origin("reasoning_opaque") ? {} : { block: JSON.stringify({ reasoning_text: chatReasoningText(item) ?? "" }) }) } }] : []
   if (protocol === "gemini") return typeof item.thoughtSignature === "string"
@@ -96,7 +96,7 @@ async function decodeSlot(protocol: AffinityProtocol, item: JsonObject, slot: Sl
     return await codec.decode(value, slot.field)
   } catch (error) {
     if (!(error instanceof InvalidAffinityStateError) || protocol !== "responses" || item.type !== "reasoning"
-      || !emptyReasoningContent(item.content) || !(value.startsWith(`${AFFINITY_MARKER}1:`) || value.startsWith(`${AFFINITY_MARKER}3:`)) || slot.field.block === undefined) throw error
+      || !emptyReasoningContent(item.content) || !hasAffinityVersion(value, [1, 3]) || slot.field.block === undefined) throw error
     // Keep issued v1 companions unchanged for rollback readers. After an exact
     // mismatch, try only equivalent empty spellings; never omit visible content.
     const companion: unknown = JSON.parse(slot.field.block)
@@ -129,9 +129,10 @@ async function agentField(item: JsonObject, carried: boolean): Promise<AffinityF
   // A sorted multiset binds duplication/substitution without binding positions.
   const commitment = await Promise.all(values.map(async value => {
     let bytes: Uint8Array
-    if (carried && value.startsWith(AFFINITY_MARKER)) {
-      if (!(value.startsWith(`${AFFINITY_MARKER}1:`) || value.startsWith(`${AFFINITY_MARKER}3:`)) || value.length > MAX_AFFINITY_WIRE_CHARS) throw new InvalidAffinityStateError()
-      const split = splitOpaqueTrailer(value.slice(AFFINITY_MARKER.length + 2), 28)
+    const frame = carried ? affinityFrame(value) : undefined
+    if (frame) {
+      if (![1, 3].includes(frame.version) || value.length > MAX_AFFINITY_WIRE_CHARS) throw new InvalidAffinityStateError()
+      const split = splitOpaqueTrailer(frame.payload, 28)
       if (!split || split.original.length > MAX_AFFINITY_PAYLOAD_BYTES) throw new InvalidAffinityStateError()
       bytes = split.original
     } else {
@@ -183,7 +184,7 @@ async function blocks(protocol: AffinityProtocol, body: JsonObject): Promise<Blo
     if (!Array.isArray(body.contents)) return found
     body.contents.forEach((content, index) => {
       if (!object(content) || !Array.isArray(content.parts)) return
-      if (content.role !== "model" && content.parts.some(part => object(part) && typeof part.thoughtSignature === "string" && part.thoughtSignature.startsWith(AFFINITY_MARKER))) throw new InvalidAffinityStateError()
+      if (content.role !== "model" && content.parts.some(part => object(part) && typeof part.thoughtSignature === "string" && isAffinityMarked(part.thoughtSignature))) throw new InvalidAffinityStateError()
       const hasTool = content.parts.some(part => object(part) && part.functionCall !== undefined)
       content.parts.forEach((part, partIndex) => {
         if (!object(part)) return
@@ -195,7 +196,7 @@ async function blocks(protocol: AffinityProtocol, body: JsonObject): Promise<Blo
     if (!Array.isArray(body.messages)) return found
     body.messages.forEach((message, index) => {
       if (!object(message)) return
-      if (message.role !== "assistant" && typeof message.reasoning_opaque === "string" && message.reasoning_opaque.startsWith(AFFINITY_MARKER)) throw new InvalidAffinityStateError()
+      if (message.role !== "assistant" && typeof message.reasoning_opaque === "string" && isAffinityMarked(message.reasoning_opaque)) throw new InvalidAffinityStateError()
       const next = body.messages instanceof Array ? body.messages[index + 1] : undefined
       found.push({ path: ["messages", index], slots: slots(protocol, message), required: false,
         unsafeToRemove: message.role !== "assistant" || (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) || (object(next) && next.role === "tool") })
@@ -223,7 +224,7 @@ async function blocks(protocol: AffinityProtocol, body: JsonObject): Promise<Blo
 }
 
 export function containsAffinityMarker(protocol: AffinityProtocol, body: Readonly<JsonObject>): boolean {
-  const marked = (value: unknown) => typeof value === "string" && value.startsWith(AFFINITY_MARKER)
+  const marked = (value: unknown) => typeof value === "string" && isAffinityMarked(value)
   if (protocol === "chat_completions") return Array.isArray(body.messages) && body.messages.some(message => object(message) && (marked(message.reasoning_opaque)
     || (Array.isArray(message.reasoning_details) && message.reasoning_details.some(detail => isEncryptedReasoningDetail(detail) && marked(detail.data)))))
   if (protocol === "gemini") return Array.isArray(body.contents) && body.contents.some(content => object(content) && Array.isArray(content.parts) && content.parts.some(part => object(part) && marked(part.thoughtSignature)))

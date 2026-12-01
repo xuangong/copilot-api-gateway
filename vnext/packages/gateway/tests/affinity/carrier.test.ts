@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { AffinityCodec, InvalidAffinityStateError, AFFINITY_MARKER, MAX_AFFINITY_WIRE_CHARS } from "../../src/shared/affinity/carrier.ts"
+import { AffinityCodec, InvalidAffinityStateError, AFFINITY_MARKER, LEGACY_AFFINITY_MARKER, MAX_AFFINITY_WIRE_CHARS } from "../../src/shared/affinity/carrier.ts"
 import type { AffinityExecutionTarget } from "@vibe-llm/provider-llm"
 
 const target: AffinityExecutionTarget = { provider: "custom", upstreamId: "up", upstreamIncarnation: "inc", credentialSubject: "subject", credentialRevision: "revision", model: "executed-model" }
@@ -19,7 +19,7 @@ test("carrier restores every UTF-16 code unit and canonical byte encodings", asy
 
 test("foreign values remain exact; recognizable broken markers never become foreign", async () => {
   for (const value of ["foreign", "AAH+/w==", "\ud800"]) expect(await codec().decode(value, field)).toEqual({ kind: "foreign", value })
-  for (const value of [AFFINITY_MARKER, `${AFFINITY_MARKER}9:AAAA`, `${AFFINITY_MARKER}1:not-base64`, `${AFFINITY_MARKER}1:${"A".repeat(MAX_AFFINITY_WIRE_CHARS)}`]) {
+  for (const value of [AFFINITY_MARKER, `${AFFINITY_MARKER}9AAAAA`, `${AFFINITY_MARKER}1Anot-base64`, `${AFFINITY_MARKER}1A${"A".repeat(MAX_AFFINITY_WIRE_CHARS)}`]) {
     await expect(codec().decode(value, field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
   }
 })
@@ -31,7 +31,39 @@ test("key, owner, domain, block and ciphertext are authenticated", async () => {
   }
   await expect(codec().decode(wire, { ...field, domain: "responses/compaction/encrypted_content" })).rejects.toBeInstanceOf(InvalidAffinityStateError)
   await expect(codec().decode(wire, { ...field, block: "swapped" })).rejects.toBeInstanceOf(InvalidAffinityStateError)
-  const offset = wire.indexOf(":1:") + 3
+  const offset = `${AFFINITY_MARKER}1A`.length
+  expect(wire.startsWith(`${AFFINITY_MARKER}1A`)).toBe(true)
   const changed = wire.slice(0, offset) + (wire[offset] === "A" ? "B" : "A") + wire.slice(offset + 1)
   await expect(codec().decode(changed, field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+})
+
+// Go clients (e.g. Antigravity) type Gemini `thoughtSignature` as `[]byte`: they reject
+// non-base64 input and re-encode with standard padded base64 on the next turn.
+const goBytesRoundTrip = (value: string): string => Buffer.from(Buffer.from(value, "base64")).toString("base64")
+const legacyWire = (wire: string): string => wire.replace(/^vnextAffinityV(\d)A/, `${LEGACY_AFFINITY_MARKER}$1:`)
+
+test("Gemini thoughtSignature carriers are canonical base64 that byte-typed clients round-trip", async () => {
+  const gemini = { domain: "gemini/part/thoughtSignature", block: "{}" }
+  const signature = Buffer.from(Array.from({ length: 777 }, (_, n) => (n * 31) % 256)).toString("base64")
+  const native = await codec().encode(signature, target, gemini)
+  const origin = await codec().encodeOrigin(target, { domain: "gemini/part/thoughtSignature" }, { syntheticItem: false })
+  for (const wire of [native, origin]) {
+    expect(wire).toMatch(/^[A-Za-z0-9+/]*={0,2}$/)
+    expect(wire.length % 4).toBe(0)
+    expect(goBytesRoundTrip(wire)).toBe(wire)
+  }
+  expect(await codec().decode(goBytesRoundTrip(native), gemini)).toEqual({ kind: "owned", value: signature, target, synthetic: false })
+  expect(await codec().decode(goBytesRoundTrip(origin), { domain: "gemini/part/thoughtSignature" })).toEqual({ kind: "origin", target, syntheticItem: false })
+})
+
+test("carriers issued with the legacy text marker still decode", async () => {
+  const native = await codec().encode("AAH+/w==", target, field)
+  expect(legacyWire(native).startsWith(`${LEGACY_AFFINITY_MARKER}1:`)).toBe(true)
+  expect(await codec().decode(legacyWire(native), field)).toEqual({ kind: "owned", value: "AAH+/w==", target, synthetic: false })
+  const originField = { domain: "responses/reasoning/encrypted_content" }
+  const origin = await codec().encodeOrigin(target, originField, { syntheticItem: true })
+  expect(await codec().decode(legacyWire(origin), originField)).toEqual({ kind: "origin", target, syntheticItem: true })
+  for (const value of [LEGACY_AFFINITY_MARKER, `${LEGACY_AFFINITY_MARKER}9:AAAA`, `${LEGACY_AFFINITY_MARKER}1A${native.slice(16)}`]) {
+    await expect(codec().decode(value, field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+  }
 })

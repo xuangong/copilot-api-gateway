@@ -19,8 +19,8 @@ test("Gemini JSON uses content-bearing metadata and preserves merged text on ori
   const input: Event = { candidates: [event([{ text: "answer" }], "STOP").candidates[0], event([{ text: "natural", thoughtSignature: "" }], "STOP", 1).candidates[0]] }
   const output = await new AffinityEgress(state()).body("gemini", input)
   const emitted = parts([output])
-  expect(emitted[0]?.thoughtSignature).toStartWith("vnext-affinity:2:")
-  expect(emitted[1]?.thoughtSignature).toStartWith("vnext-affinity:1:")
+  expect(emitted[0]?.thoughtSignature).toStartWith("vnextAffinityV2A")
+  expect(emitted[1]?.thoughtSignature).toStartWith("vnextAffinityV1A")
   const analysis = await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [{ ...emitted[0], text: "answer plus SDK merged continuation" }] }] }, codec)
   expect(analysis.prepareSource()).toEqual({ contents: [{ role: "model", parts: [{ text: "answer plus SDK merged continuation" }] }] })
   expect(input.candidates?.[0]?.content.parts[0]).toEqual({ text: "answer" })
@@ -31,7 +31,7 @@ test("Gemini streaming keeps earlier text flowing and emits one origin at the lo
   const output = await stream(input)
   expect(parts(output).map(part => part.text)).toEqual(["a", "b", "c"])
   expect(parts(output).filter(part => typeof part.thoughtSignature === "string")).toHaveLength(1)
-  expect(parts(output)[2]?.thoughtSignature).toStartWith("vnext-affinity:2:")
+  expect(parts(output)[2]?.thoughtSignature).toStartWith("vnextAffinityV2A")
   expect(output.at(-1)).toEqual(input.at(-1))
 })
 
@@ -41,7 +41,7 @@ test("Gemini immediate late natural signature is relocated onto real content wit
   expect(output).toHaveLength(1)
   expect(parts(output)).toHaveLength(1)
   expect(parts(output)[0]).toMatchObject({ text: "answer" })
-  expect(parts(output)[0]?.thoughtSignature).toStartWith("vnext-affinity:1:")
+  expect(parts(output)[0]?.thoughtSignature).toStartWith("vnextAffinityV1A")
   expect(output[0]).toMatchObject({ usageMetadata: { candidatesTokenCount: 1 }, responseId: "response", custom: "kept", candidates: [{ finishReason: "STOP" }] })
   const analysis = await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: parts(output) }] }, codec)
   expect(analysis.materialize(target)).toEqual({ contents: [{ role: "model", parts: [{ text: "answer", thoughtSignature: "native" }] }] })
@@ -52,7 +52,7 @@ test("Gemini signature-first and same-event trailers use real content instead of
     const output = await stream(input)
     expect(parts(output)).toHaveLength(1)
     expect(parts(output)[0]).toMatchObject({ text: "answer" })
-    expect(parts(output)[0]?.thoughtSignature).toStartWith("vnext-affinity:1:")
+    expect(parts(output)[0]?.thoughtSignature).toStartWith("vnextAffinityV1A")
   }
 })
 
@@ -64,7 +64,7 @@ test("Gemini preserves every real Part's natural signature and companion in JSON
   for (const emitted of [parts([json]), parts(together), parts(separate)]) {
     const analysis = await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: emitted }] }, codec)
     expect(analysis.materialize(target)).toEqual({ contents: [{ role: "model", parts: native }] })
-    expect(emitted.every(part => typeof part.thoughtSignature === "string" && part.thoughtSignature.startsWith("vnext-affinity:1:"))).toBe(true)
+    expect(emitted.every(part => typeof part.thoughtSignature === "string" && part.thoughtSignature.startsWith("vnextAffinityV1A"))).toBe(true)
   }
 })
 

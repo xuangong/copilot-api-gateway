@@ -76,9 +76,9 @@ function events(text: string): Array<Record<string, unknown>> { return text.spli
 function object(value: unknown): Record<string, unknown> { if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected fixture object"); return value as Record<string, unknown> }
 function objects(value: unknown): Array<Record<string, unknown>> { if (!Array.isArray(value)) throw new Error("Expected fixture array"); return value.map(object) }
 function naturalItem(items: Array<Record<string, unknown>>, key: string, version = 1): Record<string, unknown> {
-  const item = items.find(value => typeof value[key] === "string" && value[key].startsWith(`vnext-affinity:${version}:`))
+  const item = items.find(value => typeof value[key] === "string" && value[key].startsWith(`vnextAffinityV${version}A`))
   if (!item) throw new Error(`Expected one natural affinity item in ${key}`)
-  expect(items.filter(value => typeof value[key] === "string" && value[key].startsWith(`vnext-affinity:${version}:`))).toHaveLength(1)
+  expect(items.filter(value => typeof value[key] === "string" && value[key].startsWith(`vnextAffinityV${version}A`))).toHaveLength(1)
   return item
 }
 function messageBlocks(frames: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
@@ -125,14 +125,14 @@ for (const source of ["responses", "messages"] as const) for (const target of ["
       const done = events(text).find(event => event.type === "response.output_item.done" && object(event.item).encrypted_content === item.encrypted_content)
       expect(done?.item).toEqual(item)
     }
-    expect(source === "responses" ? item.encrypted_content : item.signature).toStartWith(`vnext-affinity:${shared ? 3 : 1}:`)
+    expect(source === "responses" ? item.encrypted_content : item.signature).toStartWith(`vnextAffinityV${shared ? 3 : 1}A`)
     const replay = source === "responses" ? { input: items } : { messages: [{ role: "assistant", content: items }, { role: "user", content: "continue" }], max_tokens: 100 }
     const second = await f.call(source, replay)
     expect(second.status).toBe(200)
     await second.text()
     expect(f.sent).toHaveLength(2)
     expect(JSON.stringify(f.sent[1])).toContain(opaque)
-    expect(JSON.stringify(f.sent[1])).not.toContain("vnext-affinity")
+    expect(JSON.stringify(f.sent[1])).not.toContain("vnextAffinityV")
     expect(JSON.stringify(f.sent[1])).toContain(JSON.stringify(thought).slice(1, -1))
     const wrongKey = await f.call(source, replay, "other")
     expect(wrongKey.status).toBe(shared ? 200 : 400)
@@ -153,7 +153,7 @@ for (const source of ["responses", "messages"] as const) for (const stream of [f
     expect(body).toContain("Invalid authenticated opaque state")
     // A streaming prefix may already authenticate the producer before a later
     // native-state overflow. It must never turn that failure into completion.
-    expect(body).not.toContain("vnext-affinity:1:")
+    expect(body).not.toContain("vnextAffinityV1A")
     expect(body).not.toContain('"type":"response.completed"')
     expect(body).not.toContain('"type":"message_stop"')
     expect(body).not.toContain('"stop_reason":"end_turn"')
@@ -187,7 +187,7 @@ for (const source of ["responses", "messages"] as const) for (const stream of [f
     const tool = emitted.find(item => item.type === (source === "responses" ? "function_call" : "tool_use"))
     expect(tool).toBeDefined()
     expect(source === "responses" ? JSON.parse(String(tool!.arguments)) : tool!.input).toEqual(input)
-    expect(body).toContain("vnext-affinity:2:")
+    expect(body).toContain("vnextAffinityV2A")
     if (source === "responses" && stream) {
       // This business argument intentionally exceeds 1 MiB. Its item is emitted
       // intact, while the independent terminal-observation bound still applies.
@@ -205,7 +205,7 @@ for (const stream of [false, true]) test(`Responses ${stream ? "SSE" : "JSON"} r
   const first = await f.call("responses", { input: "question" })
   expect(first.status).toBe(200)
   const items = outputItems("responses", await first.text(), stream)
-  const isOrigin = (item: Record<string, unknown>) => typeof item.encrypted_content === "string" && item.encrypted_content.startsWith("vnext-affinity:2:")
+  const isOrigin = (item: Record<string, unknown>) => typeof item.encrypted_content === "string" && item.encrypted_content.startsWith("vnextAffinityV2A")
   expect(items.filter(isOrigin)).toHaveLength(1)
   const replayItems = items.map(item => isOrigin(item)
     ? { ...item, content: null, internal_chat_message_metadata_passthrough: { turn_id: "client-turn" } }
@@ -219,7 +219,7 @@ for (const stream of [false, true]) test(`Responses ${stream ? "SSE" : "JSON"} r
   expect(sent.filter(item => item.type === "reasoning")).toHaveLength(1)
   expect(sent.find(item => item.type === "reasoning")?.encrypted_content).toBe(opaque)
   expect(JSON.stringify(sent)).toContain("continue")
-  expect(JSON.stringify(sent)).not.toContain("vnext-affinity:")
+  expect(JSON.stringify(sent)).not.toContain("vnextAffinityV")
   expect(JSON.stringify(sent)).not.toContain("client-turn")
   expect(JSON.stringify(sent)).toContain("native-turn")
   const wrongKey = await f.call("responses", raw, "other")
@@ -262,7 +262,7 @@ for (const source of ["responses", "messages", "chat_completions", "gemini"] as 
   const items = source === "responses" ? objects(body.output) : source === "messages" ? objects(body.content)
     : source === "chat_completions" ? [object(firstObject(body.choices).message)] : objects(object(firstObject(body.candidates).content).parts)
   const item = naturalItem(items, opaqueField)
-  expect(item[opaqueField]).toStartWith("vnext-affinity:1:")
+  expect(item[opaqueField]).toStartWith("vnextAffinityV1A")
   expect(source === "responses" ? firstObject(item.summary).text : source === "messages" ? item.thinking : source === "chat_completions" ? item.reasoning_text : item.text).toBe(thought)
   const replayInput = source === "responses" ? { input: items }
     : source === "gemini" ? { contents: [{ role: "model", parts: items }, { role: "user", parts: [{ text: "continue" }] }] }
@@ -272,7 +272,7 @@ for (const source of ["responses", "messages", "chat_completions", "gemini"] as 
   await replay.text()
   expect(JSON.stringify(f.sent[1])).toContain(opaque)
   expect(JSON.stringify(f.sent[1])).toContain(JSON.stringify(thought).slice(1, -1))
-  expect(JSON.stringify(f.sent[1])).not.toContain("vnext-affinity:")
+  expect(JSON.stringify(f.sent[1])).not.toContain("vnextAffinityV")
   await Promise.all(f.pending)
 })
 
@@ -289,8 +289,8 @@ for (const source of ["responses", "messages", "chat_completions", "gemini"] as 
   expect(response.status).toBe(200)
   const body = object(await response.json())
   expect(JSON.stringify(body)).toContain("plain answer")
-  expect(JSON.stringify(body)).toContain("vnext-affinity:2:")
-  expect(JSON.stringify(body)).not.toContain("vnext-affinity:1:")
+  expect(JSON.stringify(body)).toContain("vnextAffinityV2A")
+  expect(JSON.stringify(body)).not.toContain("vnextAffinityV1A")
   const replayInput = source === "responses" ? { input: [...objects(body.output), { role: "user", content: "continue" }] }
     : source === "gemini" ? { contents: [object(firstObject(body.candidates).content), { role: "user", parts: [{ text: "continue" }] }] }
     : { messages: [source === "messages" ? { role: "assistant", content: body.content } : object(firstObject(body.choices).message), { role: "user", content: "continue" }], max_tokens: 100 }
@@ -300,7 +300,7 @@ for (const source of ["responses", "messages", "chat_completions", "gemini"] as 
   expect(f.sent).toHaveLength(2)
   expect(JSON.stringify(f.sent[1])).toContain("plain answer")
   expect(JSON.stringify(f.sent[1])).toContain("continue")
-  expect(JSON.stringify(f.sent[1])).not.toContain("vnext-affinity:")
+  expect(JSON.stringify(f.sent[1])).not.toContain("vnextAffinityV")
   const wrongKey = await f.call(source, replayInput, "other")
   expect(wrongKey.status).toBe(400)
   await wrongKey.text()

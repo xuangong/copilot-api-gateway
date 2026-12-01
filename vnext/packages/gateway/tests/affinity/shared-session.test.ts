@@ -12,8 +12,8 @@ test("three independent instances authenticate shared native and origin state", 
   const a = codec(1), b = codec(2), c = codec(3)
   const native = await stampAffinityItem("responses", { type: "reasoning", summary: [], content: [], encrypted_content: "opaque-native" }, target, a)
   const origin = await stampAffinityOrigin("responses", { type: "reasoning", summary: [] }, target, a)
-  expect(native.encrypted_content).toStartWith("vnext-affinity:3:")
-  expect(origin.encrypted_content).toStartWith("vnext-affinity:4:")
+  expect(native.encrypted_content).toStartWith("vnextAffinityV3A")
+  expect(origin.encrypted_content).toStartWith("vnextAffinityV4A")
   for (const reader of [a, b, c]) {
     const plan = await analyzeAffinityRequest("responses", { input: [origin, { ...native, content: null }] }, reader)
     expect(plan.materialize(target).input).toEqual([{ ...native, content: null, encrypted_content: "opaque-native" }])
@@ -26,7 +26,7 @@ test("three independent instances authenticate shared native and origin state", 
 
 test("enabling shared mode retains local legacy authentication without making old history portable", async () => {
   const old = await stampAffinityItem("responses", { type: "reasoning", summary: [], encrypted_content: "old" }, target, codec(1, false))
-  expect(old.encrypted_content).toStartWith("vnext-affinity:1:")
+  expect(old.encrypted_content).toStartWith("vnextAffinityV1A")
   expect((await analyzeAffinityRequest("responses", { input: [old] }, codec(1))).hasOwned).toBe(true)
   await expect(analyzeAffinityRequest("responses", { input: [old] }, codec(2))).rejects.toBeInstanceOf(InvalidAffinityStateError)
 })
@@ -46,6 +46,6 @@ test("shared carriers preserve agent opaque groups, reject substitution and bind
   const field = { domain: "messages/thinking/signature", block: '{"thinking":"hello"}' }
   const carrier = await a.encode("native", target, field)
   await expect(b.decode(carrier, { ...field, domain: "responses/reasoning/encrypted_content" })).rejects.toBeInstanceOf(InvalidAffinityStateError)
-  await expect(b.decode(carrier.replace("vnext-affinity:3:", "vnext-affinity:1:"), field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
-  await expect(b.decode(carrier.replace("vnext-affinity:3:", "vnext-affinity:9:"), field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+  await expect(b.decode(carrier.replace("vnextAffinityV3A", "vnextAffinityV1A"), field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+  await expect(b.decode(carrier.replace("vnextAffinityV3A", "vnextAffinityV9A"), field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
 })

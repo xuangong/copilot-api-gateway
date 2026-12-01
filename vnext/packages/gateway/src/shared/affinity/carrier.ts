@@ -4,7 +4,29 @@ import { parseAffinityExecutionTarget } from "@vibe-llm/provider-llm"
 import type { AffinityExecutionTarget } from "@vibe-llm/provider-llm"
 import type { ApiKeyAffinitySecret } from "../../repo/affinity-secret.ts"
 
-export const AFFINITY_MARKER = "vnext-affinity:"
+/** Wire frame: `${AFFINITY_MARKER}<version>A<base64 payload>`. Marker, version and
+ * separator are 16 base64-alphabet chars (whole quanta), so a frame over a canonical
+ * base64 payload is itself canonical base64. Byte-typed clients (e.g. Go `[]byte` for
+ * Gemini `thoughtSignature`) can then decode and re-encode it byte-for-byte. */
+export const AFFINITY_MARKER = "vnextAffinityV"
+const AFFINITY_SEPARATOR = "A"
+/** Pre-base64 text frame `vnext-affinity:<version>:`; still accepted on ingress. */
+export const LEGACY_AFFINITY_MARKER = "vnext-affinity:"
+export const affinityPrefix = (version: number): string => `${AFFINITY_MARKER}${version}${AFFINITY_SEPARATOR}`
+export const isAffinityMarked = (value: string): boolean => value.startsWith(AFFINITY_MARKER) || value.startsWith(LEGACY_AFFINITY_MARKER)
+/** Splits a marked value; `version` is NaN when the frame header is malformed. */
+export function affinityFrame(value: string): { readonly version: number; readonly payload: string } | undefined {
+  const [marker, separator] = value.startsWith(AFFINITY_MARKER) ? [AFFINITY_MARKER, AFFINITY_SEPARATOR]
+    : value.startsWith(LEGACY_AFFINITY_MARKER) ? [LEGACY_AFFINITY_MARKER, ":"] : []
+  if (marker === undefined) return undefined
+  const digit = value[marker.length]
+  const version = digit !== undefined && /^[0-9]$/.test(digit) && value[marker.length + 1] === separator ? Number(digit) : Number.NaN
+  return { version, payload: value.slice(marker.length + 2) }
+}
+export const hasAffinityVersion = (value: string, versions: readonly number[]): boolean => {
+  const frame = affinityFrame(value)
+  return frame !== undefined && versions.includes(frame.version)
+}
 export const MAX_AFFINITY_PAYLOAD_BYTES = 1024 * 1024
 export const MAX_AFFINITY_TRAILER_BYTES = 8192
 export const MAX_AFFINITY_WIRE_CHARS = Math.ceil((MAX_AFFINITY_PAYLOAD_BYTES + MAX_AFFINITY_TRAILER_BYTES + 2) / 3) * 4 + 32
@@ -90,7 +112,7 @@ export class AffinityCodec {
     if (metadata.length + 28 > MAX_AFFINITY_TRAILER_BYTES) throw new InvalidAffinityStateError()
     const iv = crypto.getRandomValues(new Uint8Array(12))
     const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: this.originAad(field, version === 4) }, await (this.#sharedKey ?? this.#key), buffer(metadata)))
-    return `${AFFINITY_MARKER}${version}:${appendOpaqueTrailer(undefined, concatBytes(iv, encrypted))}`
+    return `${affinityPrefix(version)}${appendOpaqueTrailer(undefined, concatBytes(iv, encrypted))}`
   }
 
   async encode(value: string, target: AffinityExecutionTarget, field: AffinityField, options: { synthetic?: boolean } = {}): Promise<string> {
@@ -103,21 +125,22 @@ export class AffinityCodec {
     if (metadata.length + 28 > MAX_AFFINITY_TRAILER_BYTES) throw new InvalidAffinityStateError()
     const iv = crypto.getRandomValues(new Uint8Array(12))
     const encrypted = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: this.aad(field, original.bytes, version === 3) }, await (this.#sharedKey ?? this.#key), buffer(metadata)))
-    return `${AFFINITY_MARKER}${version}:${appendOpaqueTrailer(original, concatBytes(iv, encrypted))}`
+    return `${affinityPrefix(version)}${appendOpaqueTrailer(original, concatBytes(iv, encrypted))}`
   }
 
   async decode(value: string, field: AffinityField): Promise<DecodedAffinity> {
-    if (!value.startsWith(AFFINITY_MARKER)) return { kind: "foreign", value }
+    const frame = affinityFrame(value)
+    if (!frame) return { kind: "foreign", value }
     try {
-      const version = Number(value.slice(AFFINITY_MARKER.length, AFFINITY_MARKER.length + 1))
-      if (![1, 2, 3, 4].includes(version) || value[AFFINITY_MARKER.length + 1] !== ":") throw new InvalidAffinityStateError()
+      const { version, payload } = frame
+      if (![1, 2, 3, 4].includes(version)) throw new InvalidAffinityStateError()
       const shared = version === 3 || version === 4
       const key = shared ? this.#sharedKey : this.#key
       if (!key) throw new InvalidAffinityStateError()
       if (version === 2 || version === 4) {
         // No native payload is permitted in an origin-only frame.
-        if (value.length > Math.ceil((MAX_AFFINITY_TRAILER_BYTES + 2) / 3) * 4 + AFFINITY_MARKER.length + 2) throw new InvalidAffinityStateError()
-        const split = splitOpaqueTrailer(value.slice(AFFINITY_MARKER.length + 2), 28)
+        if (payload.length > Math.ceil((MAX_AFFINITY_TRAILER_BYTES + 2) / 3) * 4) throw new InvalidAffinityStateError()
+        const split = splitOpaqueTrailer(payload, 28)
         if (!split || split.original.length !== 0 || split.trailer.length > MAX_AFFINITY_TRAILER_BYTES) throw new InvalidAffinityStateError()
         const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buffer(split.trailer.subarray(0, 12)), additionalData: this.originAad(field, shared) }, await key, buffer(split.trailer.subarray(12)))
         const data: unknown = JSON.parse(decoder.decode(plain))
@@ -129,7 +152,7 @@ export class AffinityCodec {
       }
       boundedField(field)
       if (value.length > MAX_AFFINITY_WIRE_CHARS) throw new InvalidAffinityStateError()
-      const split = splitOpaqueTrailer(value.slice(AFFINITY_MARKER.length + 2), 28)
+      const split = splitOpaqueTrailer(payload, 28)
       if (!split || split.original.length > MAX_AFFINITY_PAYLOAD_BYTES || split.trailer.length > MAX_AFFINITY_TRAILER_BYTES) throw new InvalidAffinityStateError()
       const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buffer(split.trailer.subarray(0, 12)), additionalData: this.aad(field, split.original, shared) }, await key, buffer(split.trailer.subarray(12)))
       const data: unknown = JSON.parse(decoder.decode(plain))

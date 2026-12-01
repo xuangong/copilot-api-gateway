@@ -17,7 +17,7 @@ async function origin(targetValue = target) {
 
 test("v2 has authenticated absent native value distinct from a v1 empty native string", async () => {
   const item = await origin()
-  expect(item.encrypted_content.startsWith(`${AFFINITY_MARKER}2:`)).toBe(true)
+  expect(item.encrypted_content.startsWith(`${AFFINITY_MARKER}2A`)).toBe(true)
   expect(await codec.decode(item.encrypted_content, field)).toEqual({ kind: "origin", target, syntheticItem: true })
   const natural = await codec.encode("", target, field)
   expect(await codec.decode(natural, field)).toEqual({ kind: "owned", target, synthetic: false, value: "" })
@@ -40,10 +40,10 @@ test("v2 authenticates provenance and its domain independently of mutable visibl
     { ...field, domain: "responses/program/fingerprint" },
   ]) await expect(codec.decode(item.encrypted_content, changed)).rejects.toBeInstanceOf(InvalidAffinityStateError)
   expect(await codec.decode(item.encrypted_content, { ...field, block: "mutable visible content" })).toEqual({ kind: "origin", target, syntheticItem: true })
-  const offset = `${AFFINITY_MARKER}2:`.length
+  const offset = `${AFFINITY_MARKER}2A`.length
   for (const value of [
-    item.encrypted_content.replace(`${AFFINITY_MARKER}2:`, `${AFFINITY_MARKER}1:`),
-    item.encrypted_content.replace(`${AFFINITY_MARKER}2:`, `${AFFINITY_MARKER}3:`),
+    item.encrypted_content.replace(`${AFFINITY_MARKER}2A`, `${AFFINITY_MARKER}1A`),
+    item.encrypted_content.replace(`${AFFINITY_MARKER}2A`, `${AFFINITY_MARKER}3A`),
     item.encrypted_content.slice(0, offset) + (item.encrypted_content[offset] === "A" ? "B" : "A") + item.encrypted_content.slice(offset + 1),
   ]) await expect(codec.decode(value, field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
 })
@@ -265,9 +265,9 @@ test("origin helper stamps supported protocol slots and never overwrites a nativ
 
 test("origin carrier rejects appended native bytes, oversized and malformed frames", async () => {
   const signed = await origin()
-  const trailer = splitOpaqueTrailer(signed.encrypted_content.slice(`${AFFINITY_MARKER}2:`.length), 28)!.trailer
-  const nativePayload = `${AFFINITY_MARKER}2:${appendOpaqueTrailer({ bytes: new Uint8Array([1]), origin: "base64" }, trailer)}`
-  for (const wire of [nativePayload, `${AFFINITY_MARKER}2:${"A".repeat(12000)}`, `${AFFINITY_MARKER}2:invalid-base64`]) {
+  const trailer = splitOpaqueTrailer(signed.encrypted_content.slice(`${AFFINITY_MARKER}2A`.length), 28)!.trailer
+  const nativePayload = `${AFFINITY_MARKER}2A${appendOpaqueTrailer({ bytes: new Uint8Array([1]), origin: "base64" }, trailer)}`
+  for (const wire of [nativePayload, `${AFFINITY_MARKER}2A${"A".repeat(12000)}`, `${AFFINITY_MARKER}2Ainvalid-base64`]) {
     await expect(codec.decode(wire, field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
   }
 })
@@ -287,8 +287,10 @@ test("preparation without origin changes neither empty Gemini contents nor nativ
 })
 
 test("natural opaque bytes resembling a v2 marker still use the unchanged v1 companion binding", async () => {
-  const raw = { text: "native thought", thought: true, thoughtSignature: "vnext-affinity:2:upstream-native-bytes" }
-  const signed = await stampAffinityItem("gemini", raw, target, codec)
-  const plan = await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [signed] }] }, codec)
-  expect(plan.materialize(target)).toEqual({ contents: [{ role: "model", parts: [raw] }] })
+  for (const thoughtSignature of ["vnext-affinity:2:upstream-native-bytes", `${AFFINITY_MARKER}2Aupstream-native-bytes`]) {
+    const raw = { text: "native thought", thought: true, thoughtSignature }
+    const signed = await stampAffinityItem("gemini", raw, target, codec)
+    const plan = await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [signed] }] }, codec)
+    expect(plan.materialize(target)).toEqual({ contents: [{ role: "model", parts: [raw] }] })
+  }
 })

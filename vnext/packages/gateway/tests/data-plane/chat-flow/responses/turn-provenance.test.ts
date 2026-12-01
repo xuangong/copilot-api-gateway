@@ -36,7 +36,7 @@ for (const wantsStream of [false, true]) {
     expect(output).toHaveLength(2)
     expect(output[0]).toMatchObject({ type: "reasoning", summary: [] })
     expect(output[0]?.id).toBeString()
-    expect(output[0]?.encrypted_content).toStartWith("vnext-affinity:2:")
+    expect(output[0]?.encrypted_content).toStartWith("vnextAffinityV2A")
     expect(output[1]).toEqual(item)
     expect(saved).toEqual(output)
     if (wantsStream) {
@@ -59,8 +59,8 @@ test("terminal-only Responses with natural state still has one independent v2 pr
   if (!last || last.type !== "response.completed") throw new Error("Missing completion")
   expect(last.response.output).toHaveLength(2)
   expect(last.response.output[0]).toMatchObject({ type: "reasoning", summary: [] })
-  expect((last.response.output[0] as JsonObject).encrypted_content).toStartWith("vnext-affinity:2:")
-  expect((last.response.output[1] as JsonObject).encrypted_content).toStartWith("vnext-affinity:1:")
+  expect((last.response.output[0] as JsonObject).encrypted_content).toStartWith("vnextAffinityV2A")
+  expect((last.response.output[1] as JsonObject).encrypted_content).toStartWith("vnextAffinityV1A")
   expect(last.response.output[1]?.id).toBe("natural")
 })
 
