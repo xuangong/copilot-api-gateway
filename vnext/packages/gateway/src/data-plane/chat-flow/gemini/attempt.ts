@@ -1,3 +1,4 @@
+import { generateWithCandidateFailover } from '../shared/candidate-failover.ts'
 import type { UpstreamPausedSelection } from '../shared/select-binding'
 import { AffinityRoutingUnavailableError } from "../../../shared/affinity/analysis.ts"
 import { affinityExecutionState, materializeAffinity, type AttemptAffinity, type AffinityPreparationOptions } from "../../shared/affinity-request"
@@ -151,93 +152,97 @@ const defaultSelectBinding: SelectGeminiBinding = async ({ model, auth, dump, af
 
 // ─── Main attempt ─────────────────────────────────────────────────────────
 
+async function generateGeminiOnce(args: GeminiAttemptArgs): Promise<GeminiAttemptResult> {
+  const selectFn = args.selectBinding ?? defaultSelectBinding
+  let sel: Awaited<ReturnType<typeof selectFn>>
+  try {
+    sel = await selectFn({ model: args.model, auth: args.auth, dump: args.dump, affinity: args.affinity, affinityOptions: { signal: args.ctx.downstreamAbortSignal, inheritedHeaders: args.inheritedHeaders } })
+  } catch (error) {
+    if (error instanceof AffinityRoutingUnavailableError) return llmInternalErrorResult(error.status, error)
+    throw error
+  }
+
+  if (sel.kind === 'catalog-unavailable') return llmInternalErrorResult(503, new Error(modelCatalogUnavailableMessage(sel.bareModel, sel.failedCatalogs?.length ?? 0)))
+  if (sel.kind === 'model-not-found') return llmInternalErrorResult(404, new Error(`model not found: ${sel.bareModel}`))
+  if (sel.kind === 'no-eligible-binding') return llmInternalErrorResult(404, new Error(`no eligible binding for: ${sel.bareModel}`))
+  if (sel.kind === 'upstream-paused') return llmInternalErrorResult(503, new Error(sel.message), undefined, 'upstream-paused', { code: sel.code ?? 'upstream_paused', retryAfterSeconds: sel.retryAfterSeconds })
+  if (sel.kind === 'no-translator') return llmInternalErrorResult(500, new Error(`no translator for gemini → ${sel.targetEndpoint}`))
+
+  // Gemini has no identity target — selectPair('gemini', …) never returns
+  // 'gemini' — so every successful selection is a cross-protocol attempt.
+  // Delegate to `traverseTranslation` so telemetry (`translatorPair`) and
+  // `translateBody` propagation match messages/responses (Spec 6 §3.4 / §5).
+  const hubProtocol = sel.targetEndpoint as HubAttemptProtocol
+  const hubAttempt = (args.hubAttemptOverride ?? pickHubAttempt)(hubProtocol)
+
+  const invocation: Invocation = {
+    endpoint: sel.targetEndpoint,
+    enabledFlags: new Set(sel.binding.enabledFlags ?? []),
+    sourceApi: 'gemini',
+    payload: materializeAffinity(args.affinity, args.payload, sel.bareModel),
+    headers: {},
+  }
+  const chain: ReadonlyArray<GeminiInterceptor> = args.interceptors ?? geminiInterceptors
+  const affinityExecution = affinityExecutionState(args.affinity)
+  const { dump, inheritedHeaders, telemetryCtx, auth } = args
+  const { downstreamAbortSignal } = args.ctx
+
+  const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
+  const publicModel = sel.bareModel
+  const providerModelKey = initialProviderModelKey(bindingForTelemetry, publicModel)
+
+  const terminal = async (): Promise<GeminiAttemptResult> => {
+    return await traverseTranslation({
+      abortUpstream: args.ctx.abortUpstream,
+      dump,
+      sourcePayload: invocation.payload,
+      sourceProtocol: 'gemini',
+      hubProtocol,
+      translator: sel.translator,
+      innerAttempt: async (innerArgs) => {
+        return (await hubAttempt.generate({
+          selectBinding: async () => ({ ...sel, translator: getTranslator(hubProtocol, hubProtocol)! }),
+          payload: innerArgs.payload as never,
+          affinity: affinityExecution,
+          affinityMaterialized: true,
+          auth: innerArgs.auth as never,
+          ctx: { downstreamAbortSignal: innerArgs.signal } as never,
+          dump: innerArgs.dump,
+          telemetryCtx: innerArgs.inheritedTelemetryCtx,
+          inheritedHeaders: innerArgs.inheritedHeaders,
+          snapshotMode: innerArgs.snapshotMode,
+        } as never)) as never
+      },
+      inheritedHeaders: inheritedHeaders ?? {},
+      inheritedTelemetryCtx: telemetryCtx,
+      auth,
+      signal: downstreamAbortSignal,
+      fallbackMaxOutputTokens: (sel.binding as { upstreamMaxOutputTokens?: number }).upstreamMaxOutputTokens,
+      model: sel.bareModel,
+    }) as GeminiAttemptResult
+  }
+
+  try {
+    if (chain.length === 0) return await terminal()
+    const chainCtx: RequestContext = { ...args.ctx, targetEndpoint: sel.targetEndpoint }
+    return await runInterceptors(invocation, chainCtx, chain, terminal)
+  } catch (err) {
+    const performance = upstreamPerformanceContext(
+      args.telemetryCtx,
+      bindingForTelemetry,
+      providerModelKey,
+      publicModel,
+    )
+    // HTTPError is the legacy provider contract for upstream non-2xx; the
+    // hub attempt's ProviderResponse-based branch above already covers the
+    // new contract, but we keep this guard for providers that still throw.
+    if (err instanceof HTTPError) return await readUpstreamError(err.response, performance)
+    return llmInternalErrorResult(502, err instanceof Error ? err : new Error(String(err)), performance)
+  }
+}
+
 export const geminiAttempt = {
-  generate: async (args: GeminiAttemptArgs): Promise<GeminiAttemptResult> => {
-    const selectFn = args.selectBinding ?? defaultSelectBinding
-    let sel: Awaited<ReturnType<typeof selectFn>>
-    try {
-      sel = await selectFn({ model: args.model, auth: args.auth, dump: args.dump, affinity: args.affinity, affinityOptions: { signal: args.ctx.downstreamAbortSignal, inheritedHeaders: args.inheritedHeaders } })
-    } catch (error) {
-      if (error instanceof AffinityRoutingUnavailableError) return llmInternalErrorResult(error.status, error)
-      throw error
-    }
-
-    if (sel.kind === 'catalog-unavailable') return llmInternalErrorResult(503, new Error(modelCatalogUnavailableMessage(sel.bareModel, sel.failedCatalogs?.length ?? 0)))
-    if (sel.kind === 'model-not-found') return llmInternalErrorResult(404, new Error(`model not found: ${sel.bareModel}`))
-    if (sel.kind === 'no-eligible-binding') return llmInternalErrorResult(404, new Error(`no eligible binding for: ${sel.bareModel}`))
-    if (sel.kind === 'upstream-paused') return llmInternalErrorResult(503, new Error(sel.message), undefined, 'upstream-paused', { code: sel.code ?? 'upstream_paused', retryAfterSeconds: sel.retryAfterSeconds })
-    if (sel.kind === 'no-translator') return llmInternalErrorResult(500, new Error(`no translator for gemini → ${sel.targetEndpoint}`))
-
-    // Gemini has no identity target — selectPair('gemini', …) never returns
-    // 'gemini' — so every successful selection is a cross-protocol attempt.
-    // Delegate to `traverseTranslation` so telemetry (`translatorPair`) and
-    // `translateBody` propagation match messages/responses (Spec 6 §3.4 / §5).
-    const hubProtocol = sel.targetEndpoint as HubAttemptProtocol
-    const hubAttempt = (args.hubAttemptOverride ?? pickHubAttempt)(hubProtocol)
-
-    const invocation: Invocation = {
-      endpoint: sel.targetEndpoint,
-      enabledFlags: new Set(sel.binding.enabledFlags ?? []),
-      sourceApi: 'gemini',
-      payload: materializeAffinity(args.affinity, args.payload, sel.bareModel),
-      headers: {},
-    }
-    const chain: ReadonlyArray<GeminiInterceptor> = args.interceptors ?? geminiInterceptors
-    const affinityExecution = affinityExecutionState(args.affinity)
-    const { dump, inheritedHeaders, telemetryCtx, auth } = args
-    const { downstreamAbortSignal } = args.ctx
-
-    const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
-    const publicModel = sel.bareModel
-    const providerModelKey = initialProviderModelKey(bindingForTelemetry, publicModel)
-
-    const terminal = async (): Promise<GeminiAttemptResult> => {
-      return await traverseTranslation({
-        abortUpstream: args.ctx.abortUpstream,
-        dump,
-        sourcePayload: invocation.payload,
-        sourceProtocol: 'gemini',
-        hubProtocol,
-        translator: sel.translator,
-        innerAttempt: async (innerArgs) => {
-          return (await hubAttempt.generate({
-            selectBinding: async () => ({ ...sel, translator: getTranslator(hubProtocol, hubProtocol)! }),
-            payload: innerArgs.payload as never,
-            affinity: affinityExecution,
-            affinityMaterialized: true,
-            auth: innerArgs.auth as never,
-            ctx: { downstreamAbortSignal: innerArgs.signal } as never,
-            dump: innerArgs.dump,
-            telemetryCtx: innerArgs.inheritedTelemetryCtx,
-            inheritedHeaders: innerArgs.inheritedHeaders,
-            snapshotMode: innerArgs.snapshotMode,
-          } as never)) as never
-        },
-        inheritedHeaders: inheritedHeaders ?? {},
-        inheritedTelemetryCtx: telemetryCtx,
-        auth,
-        signal: downstreamAbortSignal,
-        fallbackMaxOutputTokens: (sel.binding as { upstreamMaxOutputTokens?: number }).upstreamMaxOutputTokens,
-        model: sel.bareModel,
-      }) as GeminiAttemptResult
-    }
-
-    try {
-      if (chain.length === 0) return await terminal()
-      const chainCtx: RequestContext = { ...args.ctx, targetEndpoint: sel.targetEndpoint }
-      return await runInterceptors(invocation, chainCtx, chain, terminal)
-    } catch (err) {
-      const performance = upstreamPerformanceContext(
-        args.telemetryCtx,
-        bindingForTelemetry,
-        providerModelKey,
-        publicModel,
-      )
-      // HTTPError is the legacy provider contract for upstream non-2xx; the
-      // hub attempt's ProviderResponse-based branch above already covers the
-      // new contract, but we keep this guard for providers that still throw.
-      if (err instanceof HTTPError) return await readUpstreamError(err.response, performance)
-      return llmInternalErrorResult(502, err instanceof Error ? err : new Error(String(err)), performance)
-    }
-  },
+  /** One attempt per eligible candidate until one answers; see candidate-failover.ts. */
+  generate: (args: GeminiAttemptArgs): Promise<GeminiAttemptResult> =>
+    generateWithCandidateFailover(args, defaultSelectBinding, generateGeminiOnce, args.ctx.downstreamAbortSignal),
 }

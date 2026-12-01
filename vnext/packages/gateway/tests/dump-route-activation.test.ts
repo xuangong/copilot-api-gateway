@@ -258,7 +258,9 @@ test("ordinary discovery and explicit probes allocate no observations while reta
   expect(calls.filter(url => url.endsWith("/models")).length).toBeGreaterThanOrEqual(2)
 })
 
-test.each([401, 403])("Copilot %i refresh and 429 retry record application calls only", async (rejectedStatus) => {
+// A 429 no longer retries on the same account (in-request failover moves on),
+// so the retried, discarded response here is a 5xx.
+test.each([401, 403])("Copilot %i refresh and 5xx retry record application calls only", async (rejectedStatus) => {
   const upstream = await saveUpstream(["chat_completions"])
   await repo.upstreams.save({ ...upstream, provider: "copilot", config: { githubToken: `synthetic-github-${crypto.randomUUID()}`, accountType: "individual" } })
   const baseReplies = replies
@@ -280,7 +282,7 @@ test.each([401, 403])("Copilot %i refresh and 429 retry record application calls
       if (applications === 2) return new Response(new ReadableStream({
         pull(controller) { discardedReads++; controller.enqueue(new TextEncoder().encode("not drained")) },
         cancel() { discardedCancels++ },
-      }, { highWaterMark: 0 }), { status: 429 })
+      }, { highWaterMark: 0 }), { status: 503 })
     }
     return baseReplies(url, init)
   }
@@ -292,7 +294,7 @@ test.each([401, 403])("Copilot %i refresh and 429 retry record application calls
     expect(discardedCancels).toBe(1)
     const attempts = record.upstreamExchanges?.attempts
     expect(attempts?.map(item => item.parentCallId)).toEqual(["call_1", "call_2", "call_3"])
-    expect(attempts?.map(item => item.status)).toEqual([rejectedStatus, 429, 200])
+    expect(attempts?.map(item => item.status)).toEqual([rejectedStatus, 503, 200])
     expect(attempts?.[1]?.response).toMatchObject({ terminal: "cancelled", observedBytes: 0, capturedBytes: 0, totalBytes: null })
     expect(attempts?.every(item => item.operation === "chat.completions")).toBe(true)
   } finally { Date.now = realNow }

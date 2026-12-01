@@ -1,3 +1,4 @@
+import { generateWithCandidateFailover } from '../shared/candidate-failover.ts'
 import type { UpstreamPausedSelection } from '../shared/select-binding'
 import { upstreamBodyDisposal } from "../shared/producer-ownership"
 import { AffinityRoutingUnavailableError } from "../../../shared/affinity/analysis.ts"
@@ -348,212 +349,216 @@ export async function validateResponsesAttempt(args: ResponsesAttemptArgs): Prom
     modelKey: selection.bareModel, upstream: selection.binding.upstream, cost: null })
 }
 
-export const responsesAttempt = {
-  generate: async (args: ResponsesAttemptArgs): Promise<ResponsesAttemptResult> => {
-    const sel = await selectResponsesAttempt(args)
-    if ("type" in sel) return sel
+async function generateResponsesOnce(args: ResponsesAttemptArgs): Promise<ResponsesAttemptResult> {
+  const sel = await selectResponsesAttempt(args)
+  if ("type" in sel) return sel
 
-    const invocation: Invocation = {
-      endpoint: 'responses',
-      enabledFlags: new Set(sel.binding.enabledFlags ?? []),
-      // The *inbound* protocol, not this attempt's. A chat-completions /
-      // messages / gemini request routed onto a Responses upstream re-enters
-      // here through `traverseTranslation`, and the web-search shim keys off
-      // this field: a native Responses client can read the upstream's own
-      // `web_search_call` items, a translated one cannot.
-      sourceApi: invocationSourceApi(args.telemetryCtx.sourceApi, 'responses'),
-      action: args.action,
-      payload: materializeAffinity(args.affinityMaterialized ? undefined : args.affinity, args.payload, sel.bareModel),
-      headers: { ...(args.inheritedHeaders ?? {}) },
-    }
-    const affinity = affinityExecutionState(args.affinity)
-    const { ctx, dump, telemetryCtx, auth, requestId, userAgent, hubAttemptOverride } = args
-    // Provider-declared interceptors go last, i.e. innermost: they wrap the
-    // terminal directly and so never observe frames synthesized by the shims
-    // above them (the server-tool ReAct loop mints `image_generation_call` /
-    // `web_search_call` items no upstream ever sends). This is where Copilot's
-    // item-id membrane runs — see `LlmModelProvider.responsesInterceptors`.
-    const chain: ReadonlyArray<ResponsesInterceptor> = [
-      ...(args.interceptors ?? responsesInterceptors),
-      ...(sel.binding.provider.responsesInterceptors ?? []),
-    ]
+  const invocation: Invocation = {
+    endpoint: 'responses',
+    enabledFlags: new Set(sel.binding.enabledFlags ?? []),
+    // The *inbound* protocol, not this attempt's. A chat-completions /
+    // messages / gemini request routed onto a Responses upstream re-enters
+    // here through `traverseTranslation`, and the web-search shim keys off
+    // this field: a native Responses client can read the upstream's own
+    // `web_search_call` items, a translated one cannot.
+    sourceApi: invocationSourceApi(args.telemetryCtx.sourceApi, 'responses'),
+    action: args.action,
+    payload: materializeAffinity(args.affinityMaterialized ? undefined : args.affinity, args.payload, sel.bareModel),
+    headers: { ...(args.inheritedHeaders ?? {}) },
+  }
+  const affinity = affinityExecutionState(args.affinity)
+  const { ctx, dump, telemetryCtx, auth, requestId, userAgent, hubAttemptOverride } = args
+  // Provider-declared interceptors go last, i.e. innermost: they wrap the
+  // terminal directly and so never observe frames synthesized by the shims
+  // above them (the server-tool ReAct loop mints `image_generation_call` /
+  // `web_search_call` items no upstream ever sends). This is where Copilot's
+  // item-id membrane runs — see `LlmModelProvider.responsesInterceptors`.
+  const chain: ReadonlyArray<ResponsesInterceptor> = [
+    ...(args.interceptors ?? responsesInterceptors),
+    ...(sel.binding.provider.responsesInterceptors ?? []),
+  ]
 
-    let upstreamResp: ProviderResponse | undefined
+  let upstreamResp: ProviderResponse | undefined
 
-    const terminal = async (): Promise<LlmExecuteResult<ProtocolFrame<ResponsesStreamEvent>>> => {
-      if (sel.targetEndpoint !== 'responses') {
-        // Cross-protocol attempt: delegate to the hub attempt via
-        // `traverseTranslation`. Kept inside the terminal handler (rather than a
-        // pre-`runInterceptors` early-return) so the interceptor chain uniformly
-        // wraps both identity and cross-protocol paths. This is a structural
-        // prerequisite for the ReAct server-tool shim (Spec 13 Phase 13-B),
-        // which needs to inspect and rewrite the invocation payload before
-        // dispatch regardless of the target endpoint.
-        //
-        // Note: `requestId` and `userAgent` are responses-specific args that are
-        // forwarded through `traverseTranslation` to the hub attempt for
-        // image-gen + telemetry correlation. The image-generation shortcut already
-        // ran before this point, so these are safe to pass through.
-        const hubProtocol = sel.targetEndpoint as HubAttemptProtocol
-        warnDroppedHostedTools(invocation.payload, { requestId, model: sel.bareModel, target: hubProtocol })
-        const hubAttempt = (hubAttemptOverride ?? pickHubAttempt)(hubProtocol)
-        return await traverseTranslation({
-          dump,
-          sourcePayload: invocation.payload,
-          sourceProtocol: 'responses',
-          hubProtocol,
-          translator: sel.translator,
-          innerAttempt: async (innerArgs) => {
-            return (await hubAttempt.generate({
-              selectBinding: async () => ({ ...sel, translator: getTranslator(hubProtocol, hubProtocol)! }),
-              payload: innerArgs.payload as never,
-              affinity,
-              affinityMaterialized: true,
-              auth: innerArgs.auth as never,
-              ctx: { downstreamAbortSignal: innerArgs.signal, abortUpstream: ctx.abortUpstream } as never,
-              dump: innerArgs.dump,
-              telemetryCtx: innerArgs.inheritedTelemetryCtx,
-              inheritedHeaders: innerArgs.inheritedHeaders,
-              snapshotMode: innerArgs.snapshotMode,
-              requestId: innerArgs.requestId,
-              userAgent: innerArgs.userAgent,
-            } as never)) as never
-          },
-          inheritedHeaders: invocation.headers,
-          inheritedTelemetryCtx: telemetryCtx,
-          auth,
-          requestId,
-          userAgent,
-          signal: ctx.downstreamAbortSignal,
-          abortUpstream: ctx.abortUpstream,
-          fallbackMaxOutputTokens: (sel.binding as { upstreamMaxOutputTokens?: number }).upstreamMaxOutputTokens,
-          model: sel.bareModel,
-        })
-      }
-
-      const upstreamPayload = await sel.translator.translateRequest(invocation.payload, {
-        signal: ctx.downstreamAbortSignal ?? new AbortController().signal,
-      })
-      const headers = new Headers({ 'content-type': 'application/json' })
-      for (const [k, v] of Object.entries(invocation.headers)) headers.set(k, v)
-      const providerReq: ProviderRequest = {
-        beforeInference: affinityFence(affinity),
-        endpoint: 'responses',
-        payload: upstreamPayload,
-        headers,
-        sourceApi: 'openai',
-        sourceProtocol: invocation.sourceApi,
-        flags: { isStreaming: invocation.payload.stream === true },
-        signal: ctx.downstreamAbortSignal,
-        action: invocation.action,
-      }
-      const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
-      const publicModel = sel.bareModel
-      const observedFetch = withUpstreamProtection(protectionIdentity(telemetryCtx, bindingForTelemetry.upstream, publicModel), request => sel.binding.provider.fetch(request))
-      upstreamResp = await fetchWithPerformance(telemetryCtx.metrics, "responses", providerReq, () => fetchAffinityUpstream(affinity, providerReq, observedFetch))
-      if (upstreamResp.status >= 200 && upstreamResp.status < 300) acceptAffinityExecution(affinity, upstreamResp)
-      const execution = upstreamResp.execution ? Object.freeze({ ...upstreamResp.execution }) : undefined
-      const providerModelKey = execution?.modelKey ?? initialProviderModelKey(bindingForTelemetry, publicModel)
-      if (upstreamResp.status < 200 || upstreamResp.status >= 300) {
-        const errResp = new Response(upstreamResp.body, { status: upstreamResp.status, headers: upstreamResp.headers })
-        const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-        return await readUpstreamError(errResp, performance)
-      }
-      if (!upstreamResp.body) {
-        const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-        return llmInternalErrorResult(502, new Error('upstream returned empty body'), performance)
-      }
-      // Streaming branch: parse the upstream SSE body as Responses frames.
-      // Non-streaming branch: buffer JSON, then synthesise frames so respond.ts
-      // can run identical telemetry plumbing in both paths. Either way the
-      // output is funnelled through `withUpstreamTelemetry({protocol:
-      // 'responses'})` so terminal-frame classification picks up
-      // `response.completed`/`response.incomplete` (success) and
-      // `response.failed` (failed).
-      const isClientStreaming = invocation.payload.stream === true
-      const upstreamContentType = upstreamResp.headers.get('content-type') ?? ''
-      const upstreamLooksJson = !upstreamContentType.includes('text/event-stream') && (!isClientStreaming || upstreamContentType.includes('application/json'))
-      const diagnose = (event: ResponsesStreamEvent): void => logFailureDiagnostics(event, {
-        request_id: telemetryCtx.requestId,
-        upstream: bindingForTelemetry.upstream,
-        model: publicModel,
-        diagnostic_stage: upstreamLooksJson ? 'upstream_json' : 'upstream_sse',
-        upstream_request_id: symbolicValue(upstreamResp?.headers.get('x-request-id') ?? upstreamResp?.headers.get('x-github-request-id')),
-      }, asRecord(upstreamPayload), bindingForTelemetry.model.limits)
-
-      let frames: AsyncIterable<ProtocolFrame<ResponsesStreamEvent>>
-      if (upstreamLooksJson) {
-        // JSON.parse failures land in the outer try/catch below — they surface
-        // as an internal-error result populated with `performance` ctx.
-        const parsed = await readUpstreamResponsesJson(upstreamResp.body)
-        if (parsed.status === 'failed') diagnose({ type: 'response.failed', response: parsed })
-        const json = invocation.action === 'compact' && upstreamResp.compactAdapter
-          ? { ...parsed, ...upstreamResp.compactAdapter(parsed) }
-          : upstreamResp.responsesAdapter?.result?.(parsed) ?? parsed
-        observeUpstreamJson(upstreamResp, json)
-        frames = synthesizeResponsesFramesFromJson(json)
-      } else {
-        frames = adaptResponsesFrames(
-          parseResponsesStream(upstreamResp.body, { signal: ctx.downstreamAbortSignal, onEvent: diagnose }),
-          upstreamResp.responsesAdapter,
-        )
-      }
-      frames = selectedTierFrames("responses", frames, execution?.serviceTier)
-      const { events: decorated } = withUpstreamTelemetry(observeUpstreamFrames(upstreamResp, frames, upstreamLooksJson), {
-        abortSignal: ctx.downstreamAbortSignal,
-        onFailure: ctx.abortUpstream,
-        protocol: 'responses',
-      })
-      const identityInput = { incomingModel: telemetryCtx.incomingModel, publicModel }
-      const modelIdentity = telemetryModelIdentity(bindingForTelemetry, providerModelKey, identityInput, execution)
-      const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-      return { ...llmEventResult(
-        decorated,
-        modelIdentity,
-        performance,
-        undefined,
-        undefined,
-        undefined,
-        modelIdentityResolver(bindingForTelemetry, identityInput, execution),
-      ), discardProducer: upstreamBodyDisposal(upstreamResp.body) }
-    }
-
-    try {
-      if (chain.length === 0) return await terminal()
-      // `bindingScope` rides along for the same reason `apiKeyId` does: the
-      // server-tool shim dispatches its own upstream call (the image sub-call
-      // against /images/generations) and has to re-enumerate bindings for a
-      // different model. Without the caller's scope that enumeration sees only
-      // globally-owned upstreams and mis-reports a reachable model as absent.
-      const chainCtx: GatewayRequestContext = {
-        ...ctx,
-        registerPlaintextCompaction: item => {
-          if (item.id && item.encrypted_content) affinity?.plaintextCompactions?.add(JSON.stringify([item.id, item.encrypted_content]))
-        },
+  const terminal = async (): Promise<LlmExecuteResult<ProtocolFrame<ResponsesStreamEvent>>> => {
+    if (sel.targetEndpoint !== 'responses') {
+      // Cross-protocol attempt: delegate to the hub attempt via
+      // `traverseTranslation`. Kept inside the terminal handler (rather than a
+      // pre-`runInterceptors` early-return) so the interceptor chain uniformly
+      // wraps both identity and cross-protocol paths. This is a structural
+      // prerequisite for the ReAct server-tool shim (Spec 13 Phase 13-B),
+      // which needs to inspect and rewrite the invocation payload before
+      // dispatch regardless of the target endpoint.
+      //
+      // Note: `requestId` and `userAgent` are responses-specific args that are
+      // forwarded through `traverseTranslation` to the hub attempt for
+      // image-gen + telemetry correlation. The image-generation shortcut already
+      // ran before this point, so these are safe to pass through.
+      const hubProtocol = sel.targetEndpoint as HubAttemptProtocol
+      warnDroppedHostedTools(invocation.payload, { requestId, model: sel.bareModel, target: hubProtocol })
+      const hubAttempt = (hubAttemptOverride ?? pickHubAttempt)(hubProtocol)
+      return await traverseTranslation({
         dump,
-        incomingModel: telemetryCtx.incomingModel,
-        targetEndpoint: sel.targetEndpoint,
-        bindingScope: {
-          upstreamIds: auth.upstreamIds,
-          ...(auth.ownerId !== undefined ? { ownerId: auth.ownerId } : {}),
-          ...(auth.copilot !== undefined ? { copilot: auth.copilot } : {}),
-          ...(auth.pin !== undefined ? { pin: auth.pin } : {}),
+        sourcePayload: invocation.payload,
+        sourceProtocol: 'responses',
+        hubProtocol,
+        translator: sel.translator,
+        innerAttempt: async (innerArgs) => {
+          return (await hubAttempt.generate({
+            selectBinding: async () => ({ ...sel, translator: getTranslator(hubProtocol, hubProtocol)! }),
+            payload: innerArgs.payload as never,
+            affinity,
+            affinityMaterialized: true,
+            auth: innerArgs.auth as never,
+            ctx: { downstreamAbortSignal: innerArgs.signal, abortUpstream: ctx.abortUpstream } as never,
+            dump: innerArgs.dump,
+            telemetryCtx: innerArgs.inheritedTelemetryCtx,
+            inheritedHeaders: innerArgs.inheritedHeaders,
+            snapshotMode: innerArgs.snapshotMode,
+            requestId: innerArgs.requestId,
+            userAgent: innerArgs.userAgent,
+          } as never)) as never
         },
-      }
-      return await runInterceptors(invocation, chainCtx, chain, terminal)
-    } catch (err) {
-      if (upstreamResp?.body) void upstreamResp.body.cancel().catch(() => {})
-      const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
-      const publicModel = sel.bareModel
-      const providerModelKey = initialProviderModelKey(bindingForTelemetry, publicModel)
-      const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-      // HTTPError is the legacy provider contract for upstream non-2xx; the
-      // ProviderResponse-based branch above already covers the new contract,
-      // but we keep this guard for providers that still throw.
-      if (err instanceof HTTPError) return await readUpstreamError(err.response, performance)
-      return llmInternalErrorResult(502, err instanceof Error ? err : new Error(String(err)), performance)
+        inheritedHeaders: invocation.headers,
+        inheritedTelemetryCtx: telemetryCtx,
+        auth,
+        requestId,
+        userAgent,
+        signal: ctx.downstreamAbortSignal,
+        abortUpstream: ctx.abortUpstream,
+        fallbackMaxOutputTokens: (sel.binding as { upstreamMaxOutputTokens?: number }).upstreamMaxOutputTokens,
+        model: sel.bareModel,
+      })
     }
-  },
+
+    const upstreamPayload = await sel.translator.translateRequest(invocation.payload, {
+      signal: ctx.downstreamAbortSignal ?? new AbortController().signal,
+    })
+    const headers = new Headers({ 'content-type': 'application/json' })
+    for (const [k, v] of Object.entries(invocation.headers)) headers.set(k, v)
+    const providerReq: ProviderRequest = {
+      beforeInference: affinityFence(affinity),
+      endpoint: 'responses',
+      payload: upstreamPayload,
+      headers,
+      sourceApi: 'openai',
+      sourceProtocol: invocation.sourceApi,
+      flags: { isStreaming: invocation.payload.stream === true },
+      signal: ctx.downstreamAbortSignal,
+      action: invocation.action,
+    }
+    const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
+    const publicModel = sel.bareModel
+    const observedFetch = withUpstreamProtection(protectionIdentity(telemetryCtx, bindingForTelemetry.upstream, publicModel), request => sel.binding.provider.fetch(request))
+    upstreamResp = await fetchWithPerformance(telemetryCtx.metrics, "responses", providerReq, () => fetchAffinityUpstream(affinity, providerReq, observedFetch))
+    if (upstreamResp.status >= 200 && upstreamResp.status < 300) acceptAffinityExecution(affinity, upstreamResp)
+    const execution = upstreamResp.execution ? Object.freeze({ ...upstreamResp.execution }) : undefined
+    const providerModelKey = execution?.modelKey ?? initialProviderModelKey(bindingForTelemetry, publicModel)
+    if (upstreamResp.status < 200 || upstreamResp.status >= 300) {
+      const errResp = new Response(upstreamResp.body, { status: upstreamResp.status, headers: upstreamResp.headers })
+      const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+      return await readUpstreamError(errResp, performance)
+    }
+    if (!upstreamResp.body) {
+      const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+      return llmInternalErrorResult(502, new Error('upstream returned empty body'), performance)
+    }
+    // Streaming branch: parse the upstream SSE body as Responses frames.
+    // Non-streaming branch: buffer JSON, then synthesise frames so respond.ts
+    // can run identical telemetry plumbing in both paths. Either way the
+    // output is funnelled through `withUpstreamTelemetry({protocol:
+    // 'responses'})` so terminal-frame classification picks up
+    // `response.completed`/`response.incomplete` (success) and
+    // `response.failed` (failed).
+    const isClientStreaming = invocation.payload.stream === true
+    const upstreamContentType = upstreamResp.headers.get('content-type') ?? ''
+    const upstreamLooksJson = !upstreamContentType.includes('text/event-stream') && (!isClientStreaming || upstreamContentType.includes('application/json'))
+    const diagnose = (event: ResponsesStreamEvent): void => logFailureDiagnostics(event, {
+      request_id: telemetryCtx.requestId,
+      upstream: bindingForTelemetry.upstream,
+      model: publicModel,
+      diagnostic_stage: upstreamLooksJson ? 'upstream_json' : 'upstream_sse',
+      upstream_request_id: symbolicValue(upstreamResp?.headers.get('x-request-id') ?? upstreamResp?.headers.get('x-github-request-id')),
+    }, asRecord(upstreamPayload), bindingForTelemetry.model.limits)
+
+    let frames: AsyncIterable<ProtocolFrame<ResponsesStreamEvent>>
+    if (upstreamLooksJson) {
+      // JSON.parse failures land in the outer try/catch below — they surface
+      // as an internal-error result populated with `performance` ctx.
+      const parsed = await readUpstreamResponsesJson(upstreamResp.body)
+      if (parsed.status === 'failed') diagnose({ type: 'response.failed', response: parsed })
+      const json = invocation.action === 'compact' && upstreamResp.compactAdapter
+        ? { ...parsed, ...upstreamResp.compactAdapter(parsed) }
+        : upstreamResp.responsesAdapter?.result?.(parsed) ?? parsed
+      observeUpstreamJson(upstreamResp, json)
+      frames = synthesizeResponsesFramesFromJson(json)
+    } else {
+      frames = adaptResponsesFrames(
+        parseResponsesStream(upstreamResp.body, { signal: ctx.downstreamAbortSignal, onEvent: diagnose }),
+        upstreamResp.responsesAdapter,
+      )
+    }
+    frames = selectedTierFrames("responses", frames, execution?.serviceTier)
+    const { events: decorated } = withUpstreamTelemetry(observeUpstreamFrames(upstreamResp, frames, upstreamLooksJson), {
+      abortSignal: ctx.downstreamAbortSignal,
+      onFailure: ctx.abortUpstream,
+      protocol: 'responses',
+    })
+    const identityInput = { incomingModel: telemetryCtx.incomingModel, publicModel }
+    const modelIdentity = telemetryModelIdentity(bindingForTelemetry, providerModelKey, identityInput, execution)
+    const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+    return { ...llmEventResult(
+      decorated,
+      modelIdentity,
+      performance,
+      undefined,
+      undefined,
+      undefined,
+      modelIdentityResolver(bindingForTelemetry, identityInput, execution),
+    ), discardProducer: upstreamBodyDisposal(upstreamResp.body) }
+  }
+
+  try {
+    if (chain.length === 0) return await terminal()
+    // `bindingScope` rides along for the same reason `apiKeyId` does: the
+    // server-tool shim dispatches its own upstream call (the image sub-call
+    // against /images/generations) and has to re-enumerate bindings for a
+    // different model. Without the caller's scope that enumeration sees only
+    // globally-owned upstreams and mis-reports a reachable model as absent.
+    const chainCtx: GatewayRequestContext = {
+      ...ctx,
+      registerPlaintextCompaction: item => {
+        if (item.id && item.encrypted_content) affinity?.plaintextCompactions?.add(JSON.stringify([item.id, item.encrypted_content]))
+      },
+      dump,
+      incomingModel: telemetryCtx.incomingModel,
+      targetEndpoint: sel.targetEndpoint,
+      bindingScope: {
+        upstreamIds: auth.upstreamIds,
+        ...(auth.ownerId !== undefined ? { ownerId: auth.ownerId } : {}),
+        ...(auth.copilot !== undefined ? { copilot: auth.copilot } : {}),
+        ...(auth.pin !== undefined ? { pin: auth.pin } : {}),
+      },
+    }
+    return await runInterceptors(invocation, chainCtx, chain, terminal)
+  } catch (err) {
+    if (upstreamResp?.body) void upstreamResp.body.cancel().catch(() => {})
+    const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
+    const publicModel = sel.bareModel
+    const providerModelKey = initialProviderModelKey(bindingForTelemetry, publicModel)
+    const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+    // HTTPError is the legacy provider contract for upstream non-2xx; the
+    // ProviderResponse-based branch above already covers the new contract,
+    // but we keep this guard for providers that still throw.
+    if (err instanceof HTTPError) return await readUpstreamError(err.response, performance)
+    return llmInternalErrorResult(502, err instanceof Error ? err : new Error(String(err)), performance)
+  }
+}
+
+export const responsesAttempt = {
+  /** One attempt per eligible candidate until one answers; see candidate-failover.ts. */
+  generate: (args: ResponsesAttemptArgs): Promise<ResponsesAttemptResult> =>
+    generateWithCandidateFailover(args, defaultSelectBinding, generateResponsesOnce, args.ctx.downstreamAbortSignal),
 }
 
 /**

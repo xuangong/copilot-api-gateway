@@ -273,10 +273,18 @@ test('onRetriedAttempt — a rejection that is not replayed is left for the call
   expect(seen).toEqual([])
 })
 
-test('onRetriedAttempt — a retried 429 inside the transport is reported', async () => {
+test('onRetriedAttempt — a retried 5xx inside the transport is reported', async () => {
   const seen: Array<{ status?: number; outcome?: string }> = []
-  const { provider } = providerWithRefresh([429, 200], async () => ({ token: 'fresh' }))
+  const { provider } = providerWithRefresh([503, 200], async () => ({ token: 'fresh' }))
   const res = await provider.fetch(chatRequest({ onRetriedAttempt: (a: { status?: number; outcome?: string }) => { seen.push(a) } }))
   expect(res.status).toBe(200)
-  expect(seen).toEqual([{ status: 429 }])
+  expect(seen).toEqual([{ status: 503 }])
+})
+
+test('a 429 is not retried on the same account; in-request failover moves on instead', async () => {
+  const seen: Array<{ status?: number; outcome?: string }> = []
+  const { provider } = providerWithRefresh([429, 200], async () => ({ token: 'fresh' }))
+  const res = await provider.fetch(chatRequest({ onRetriedAttempt: (a: { status?: number; outcome?: string }) => { seen.push(a) } })).catch((error: { response?: Response }) => error.response)
+  expect(res?.status).toBe(429)
+  expect(seen).toEqual([])
 })

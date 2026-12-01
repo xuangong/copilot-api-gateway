@@ -108,6 +108,12 @@ export async function callCopilotAPI({
       body,
       timeout,
       fetchImpl: fetcher,
+      // A 429 moves to another account through in-request failover rather than
+      // re-hitting the limited one; a timed-out POST may already have run and
+      // billed. One retry still covers a transient 5xx or connection reset.
+      maxRetries: 1,
+      retryRateLimited: false,
+      retryTimeout: false,
       ...(onRetriedAttempt ? { onRetry: onRetriedAttempt } : {}),
     })
   } catch (error) {

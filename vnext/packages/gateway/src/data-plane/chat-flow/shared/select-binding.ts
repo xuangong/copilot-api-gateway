@@ -18,6 +18,7 @@ import {
   enumerateBindingCandidates,
   type EnumerateResult,
   type EnumerateOptions,
+  type MaterializedBindingCandidate,
 } from '../../routing/candidates.ts'
 import { getTranslator, type PairTranslator } from '../../dispatch/translator-registry.ts'
 import { describeGroupExhausted, describePausedRoute } from '../../routing/paused-route.ts'
@@ -29,11 +30,18 @@ import type { ApiKeyId } from '../../../repo/branded-ids.ts'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
+/** `next` yields the following eligible candidate, lazily, for in-request
+ * failover. Absent when the request is bound to one route (pin or owned state). */
+export interface SelectBindingOk {
+  kind: 'ok'; binding: LlmProviderBinding; targetEndpoint: EndpointKey; translator: PairTranslator; bareModel: string
+  next?: () => Promise<SelectBindingOk | undefined>
+}
+
 export interface UpstreamPausedSelection { kind: 'upstream-paused'; bareModel: string; message: string; retryAfterSeconds: number; code?: 'upstream_paused' | 'group_quota_exhausted' }
 
 export type SelectBindingResult =
   | UpstreamPausedSelection
-  | { kind: 'ok'; binding: LlmProviderBinding; targetEndpoint: EndpointKey; translator: PairTranslator; bareModel: string }
+  | SelectBindingOk
   | { kind: 'catalog-unavailable'; bareModel: string; failedCatalogs: readonly string[] }
   | { kind: 'model-not-found'; bareModel: string }
   | { kind: 'no-eligible-binding'; bareModel: string }
@@ -153,5 +161,23 @@ export async function selectBindingForProtocol(
   }
   const translator = getTranslator(args.protocol, first.targetEndpoint)
   if (!translator) return { kind: "no-translator", bareModel, targetEndpoint: first.targetEndpoint }
-  return { kind: "ok", binding: first.binding, targetEndpoint: first.targetEndpoint, translator, bareModel }
+  if (constrained || args.auth.pin || enumeration.upstreamPin) return { kind: "ok", binding: first.binding, targetEndpoint: first.targetEndpoint, translator, bareModel }
+  // The remaining candidates, in the same order, materialized only when a
+  // failover actually asks for one. Each becomes the balance commitment it serves.
+  const ordered = balance?.ordered ?? candidates
+  let index = ordered.findIndex(candidate => candidate.binding.upstream === first.binding.upstream && candidate.targetEndpoint === first.targetEndpoint) + 1
+  const next = async (): Promise<SelectBindingOk | undefined> => {
+    while (index > 0 && index < ordered.length) {
+      const candidate = ordered[index++]!
+      args.affinityOptions?.signal?.throwIfAborted()
+      const ready = enumeration.materialize ? await enumeration.materialize(candidate) : candidate as MaterializedBindingCandidate
+      if (!ready) continue
+      const nextTranslator = getTranslator(args.protocol, ready.targetEndpoint)
+      if (!nextTranslator) continue
+      try { balance?.commit(ready.binding.upstream) } catch { /* the request is served regardless */ }
+      return { kind: "ok", binding: ready.binding, targetEndpoint: ready.targetEndpoint, translator: nextTranslator, bareModel, next }
+    }
+    return undefined
+  }
+  return { kind: "ok", binding: first.binding, targetEndpoint: first.targetEndpoint, translator, bareModel, next }
 }

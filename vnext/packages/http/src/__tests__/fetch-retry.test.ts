@@ -24,6 +24,30 @@ describe('fetchWithRetry', () => {
     globalThis.fetch = realFetch
   })
 
+  test('retryRateLimited:false returns a 429 at once instead of re-hitting the limited target', async () => {
+    responses.push(() => new Response('slow down', { status: 429, headers: { 'retry-after': '30' } }))
+    const res = await fetchWithRetry('https://example.com', { retryRateLimited: false, retryDelay: 1 })
+    expect(res.status).toBe(429)
+    expect(res.headers.get('retry-after')).toBe('30')
+    expect(calls).toHaveLength(1)
+  })
+
+  test('retryRateLimited:false still retries a 5xx', async () => {
+    responses.push(() => new Response('', { status: 503 }), () => new Response('ok', { status: 200 }))
+    const res = await fetchWithRetry('https://example.com', { retryRateLimited: false, maxRetries: 1, retryDelay: 1 })
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(2)
+  })
+
+  test('retryTimeout:false does not resend a POST that timed out', async () => {
+    responses.push(() => new Promise<Response>((_resolve, reject) => {
+      const signal = calls.at(-1)?.init?.signal
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    await expect(fetchWithRetry('https://example.com', { method: 'POST', timeout: 20, retryTimeout: false, retryDelay: 1 })).rejects.toThrow(/timeout/i)
+    expect(calls).toHaveLength(1)
+  })
+
   test('returns 200 on first success without retrying', async () => {
     responses.push(() => new Response('ok', { status: 200 }))
     const res = await fetchWithRetry('https://example.com')

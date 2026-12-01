@@ -1,3 +1,4 @@
+import { generateWithCandidateFailover } from '../shared/candidate-failover.ts'
 import type { UpstreamPausedSelection } from '../shared/select-binding'
 import { upstreamBodyDisposal } from "../shared/producer-ownership"
 import { AffinityRoutingUnavailableError } from "../../../shared/affinity/analysis.ts"
@@ -306,188 +307,192 @@ export async function* synthesizeMessagesFramesFromJson(
 
 // ─── Main attempt ─────────────────────────────────────────────────────────
 
-export const messagesAttempt = {
-  generate: async (args: MessagesAttemptArgs): Promise<MessagesAttemptResult> => {
-    const selectFn = args.selectBinding ?? defaultSelectBinding
-    let sel: Awaited<ReturnType<typeof selectFn>>
-    try {
-      sel = await selectFn({ model: args.payload.model, auth: args.auth, dump: args.dump, affinity: args.affinity, affinityOptions: { signal: args.ctx.downstreamAbortSignal, inheritedHeaders: args.inheritedHeaders, inboundHeaders: args.inboundHeaders } })
-    } catch (error) {
-      if (error instanceof AffinityRoutingUnavailableError) return llmInternalErrorResult(error.status, error)
-      throw error
+async function generateMessagesOnce(args: MessagesAttemptArgs): Promise<MessagesAttemptResult> {
+  const selectFn = args.selectBinding ?? defaultSelectBinding
+  let sel: Awaited<ReturnType<typeof selectFn>>
+  try {
+    sel = await selectFn({ model: args.payload.model, auth: args.auth, dump: args.dump, affinity: args.affinity, affinityOptions: { signal: args.ctx.downstreamAbortSignal, inheritedHeaders: args.inheritedHeaders, inboundHeaders: args.inboundHeaders } })
+  } catch (error) {
+    if (error instanceof AffinityRoutingUnavailableError) return llmInternalErrorResult(error.status, error)
+    throw error
+  }
+
+  // Root parity: 404 envelope uses the legacy "No messages upstream available
+  // for model: <id>. Run GET /v1/models for available ids." message so SDK
+  // error parsing and user-facing messages line up across both deployments.
+  if (sel.kind === 'catalog-unavailable') return llmInternalErrorResult(503, new Error(modelCatalogUnavailableMessage(sel.bareModel, sel.failedCatalogs?.length ?? 0)))
+  if (sel.kind === 'model-not-found') return llmInternalErrorResult(404, new Error(`No messages upstream available for model: ${sel.bareModel}. Run GET /v1/models for available ids.`))
+  if (sel.kind === 'no-eligible-binding') return llmInternalErrorResult(404, new Error(`No messages upstream available for model: ${sel.bareModel}. Run GET /v1/models for available ids.`))
+  if (sel.kind === 'upstream-paused') return llmInternalErrorResult(503, new Error(sel.message), undefined, 'upstream-paused', { code: sel.code ?? 'upstream_paused', retryAfterSeconds: sel.retryAfterSeconds })
+  if (sel.kind === 'no-translator') return llmInternalErrorResult(500, new Error(`no translator for messages → ${sel.targetEndpoint}`))
+
+  const affinityExecution = affinityExecutionState(args.affinity)
+  const requestCtx = args.ctx
+  const { downstreamAbortSignal, abortUpstream } = requestCtx
+  const telemetryCtx = args.telemetryCtx
+
+  if (sel.targetEndpoint !== 'messages') {
+    // Cross-protocol attempt: delegate to the hub attempt via
+    // `traverseTranslation`. The translator shapes the request payload into
+    // the hub protocol, the hub attempt issues the upstream call, then the
+    // translator's event mapper rewraps the returned event stream so the
+    // messages caller still sees its native frames. See Spec 6 §3.4.
+    const hubProtocol = sel.targetEndpoint as HubAttemptProtocol
+    const hubAttempt = (args.hubAttemptOverride ?? pickHubAttempt)(hubProtocol)
+    return await traverseTranslation({
+      abortUpstream: args.ctx.abortUpstream,
+      dump: args.dump,
+      sourcePayload: materializeAffinity(args.affinityMaterialized ? undefined : args.affinity, args.payload, sel.bareModel),
+      sourceProtocol: 'messages',
+      hubProtocol,
+      translator: sel.translator,
+      innerAttempt: async (innerArgs) => {
+        return (await hubAttempt.generate({
+          selectBinding: async () => ({ ...sel, translator: getTranslator(hubProtocol, hubProtocol)! }),
+          payload: innerArgs.payload as never,
+          affinity: affinityExecution,
+          affinityMaterialized: true,
+          auth: innerArgs.auth as never,
+          // Hosted tools in the hub still need this key's search settings.
+          ctx: { ...requestCtx, downstreamAbortSignal: innerArgs.signal },
+          dump: innerArgs.dump,
+          telemetryCtx: innerArgs.inheritedTelemetryCtx,
+          inheritedHeaders: innerArgs.inheritedHeaders,
+          snapshotMode: innerArgs.snapshotMode,
+        } as never)) as never
+      },
+      inheritedHeaders: { ...allowedInboundHeaders(args.inboundHeaders, sel.binding.provider), ...(args.inheritedHeaders ?? {}) },
+      inheritedTelemetryCtx: args.telemetryCtx,
+      auth: args.auth,
+      signal: args.ctx.downstreamAbortSignal,
+      fallbackMaxOutputTokens: (sel.binding as { upstreamMaxOutputTokens?: number }).upstreamMaxOutputTokens,
+      model: sel.bareModel,
+    })
+  }
+
+  // snapshotMode is a no-op for messages (per spec 6 §3.5 — only `responses`
+  // owns the snapshot sidecar; other source protocols ignore the hint).
+  const invocation: Invocation = {
+    endpoint: 'messages',
+    enabledFlags: new Set([...(sel.binding.enabledFlags ?? []), 'messages-web-search-shim']),
+    // The *inbound* protocol, not this attempt's. When a gemini / responses /
+    // chat-completions request is translated onto a messages upstream, this
+    // attempt still runs, but the client never sees Messages frames and can
+    // therefore not honour a `pause_turn` handback — the web-search shim
+    // keys off this field to drive the continuation server-side instead.
+    // `telemetryCtx.sourceApi` is the only value threaded intact through
+    // `traverseTranslation`, so it is the source of truth here.
+    sourceApi: invocationSourceApi(args.telemetryCtx.sourceApi, 'messages'),
+    payload: materializeAffinity(args.affinityMaterialized ? undefined : args.affinity, args.payload, sel.bareModel),
+    // Client headers first, gateway-derived headers second: `inheritedHeaders`
+    // comes from the translation path and is authoritative, so it wins any
+    // name collision with what the caller sent.
+    headers: { ...allowedInboundHeaders(args.inboundHeaders, sel.binding.provider), ...(args.inheritedHeaders ?? {}) },
+  }
+  const chain: ReadonlyArray<MessagesInterceptor> = args.interceptors ?? messagesInterceptors
+
+  let upstreamResp: ProviderResponse | undefined
+
+  const preservesFormat = responsesFormatGuard(invocation.sourceApi, invocation.endpoint, invocation.payload)
+
+  const terminal = async (): Promise<LlmExecuteResult<ProtocolFrame<MessagesStreamEvent>>> => {
+    const upstreamPayload = await sel.translator.translateRequest(invocation.payload, {
+      signal: downstreamAbortSignal ?? new AbortController().signal,
+    })
+    if (!preservesFormat(upstreamPayload)) {
+      return llmInternalErrorResult(400, new TranslatorValidationError(responsesFormatMismatchMessage, 'text.format'), undefined, 'translator-validation')
     }
-
-    // Root parity: 404 envelope uses the legacy "No messages upstream available
-    // for model: <id>. Run GET /v1/models for available ids." message so SDK
-    // error parsing and user-facing messages line up across both deployments.
-    if (sel.kind === 'catalog-unavailable') return llmInternalErrorResult(503, new Error(modelCatalogUnavailableMessage(sel.bareModel, sel.failedCatalogs?.length ?? 0)))
-    if (sel.kind === 'model-not-found') return llmInternalErrorResult(404, new Error(`No messages upstream available for model: ${sel.bareModel}. Run GET /v1/models for available ids.`))
-    if (sel.kind === 'no-eligible-binding') return llmInternalErrorResult(404, new Error(`No messages upstream available for model: ${sel.bareModel}. Run GET /v1/models for available ids.`))
-    if (sel.kind === 'upstream-paused') return llmInternalErrorResult(503, new Error(sel.message), undefined, 'upstream-paused', { code: sel.code ?? 'upstream_paused', retryAfterSeconds: sel.retryAfterSeconds })
-    if (sel.kind === 'no-translator') return llmInternalErrorResult(500, new Error(`no translator for messages → ${sel.targetEndpoint}`))
-
-    const affinityExecution = affinityExecutionState(args.affinity)
-    const requestCtx = args.ctx
-    const { downstreamAbortSignal, abortUpstream } = requestCtx
-    const telemetryCtx = args.telemetryCtx
-
-    if (sel.targetEndpoint !== 'messages') {
-      // Cross-protocol attempt: delegate to the hub attempt via
-      // `traverseTranslation`. The translator shapes the request payload into
-      // the hub protocol, the hub attempt issues the upstream call, then the
-      // translator's event mapper rewraps the returned event stream so the
-      // messages caller still sees its native frames. See Spec 6 §3.4.
-      const hubProtocol = sel.targetEndpoint as HubAttemptProtocol
-      const hubAttempt = (args.hubAttemptOverride ?? pickHubAttempt)(hubProtocol)
-      return await traverseTranslation({
-        abortUpstream: args.ctx.abortUpstream,
-        dump: args.dump,
-        sourcePayload: materializeAffinity(args.affinityMaterialized ? undefined : args.affinity, args.payload, sel.bareModel),
-        sourceProtocol: 'messages',
-        hubProtocol,
-        translator: sel.translator,
-        innerAttempt: async (innerArgs) => {
-          return (await hubAttempt.generate({
-            selectBinding: async () => ({ ...sel, translator: getTranslator(hubProtocol, hubProtocol)! }),
-            payload: innerArgs.payload as never,
-            affinity: affinityExecution,
-            affinityMaterialized: true,
-            auth: innerArgs.auth as never,
-            // Hosted tools in the hub still need this key's search settings.
-            ctx: { ...requestCtx, downstreamAbortSignal: innerArgs.signal },
-            dump: innerArgs.dump,
-            telemetryCtx: innerArgs.inheritedTelemetryCtx,
-            inheritedHeaders: innerArgs.inheritedHeaders,
-            snapshotMode: innerArgs.snapshotMode,
-          } as never)) as never
-        },
-        inheritedHeaders: { ...allowedInboundHeaders(args.inboundHeaders, sel.binding.provider), ...(args.inheritedHeaders ?? {}) },
-        inheritedTelemetryCtx: args.telemetryCtx,
-        auth: args.auth,
-        signal: args.ctx.downstreamAbortSignal,
-        fallbackMaxOutputTokens: (sel.binding as { upstreamMaxOutputTokens?: number }).upstreamMaxOutputTokens,
-        model: sel.bareModel,
-      })
-    }
-
-    // snapshotMode is a no-op for messages (per spec 6 §3.5 — only `responses`
-    // owns the snapshot sidecar; other source protocols ignore the hint).
-    const invocation: Invocation = {
+    const headers = new Headers({ 'content-type': 'application/json' })
+    for (const [k, v] of Object.entries(invocation.headers)) headers.set(k, v)
+    const providerReq: ProviderRequest = {
+      beforeInference: affinityFence(affinityExecution),
       endpoint: 'messages',
-      enabledFlags: new Set([...(sel.binding.enabledFlags ?? []), 'messages-web-search-shim']),
-      // The *inbound* protocol, not this attempt's. When a gemini / responses /
-      // chat-completions request is translated onto a messages upstream, this
-      // attempt still runs, but the client never sees Messages frames and can
-      // therefore not honour a `pause_turn` handback — the web-search shim
-      // keys off this field to drive the continuation server-side instead.
-      // `telemetryCtx.sourceApi` is the only value threaded intact through
-      // `traverseTranslation`, so it is the source of truth here.
-      sourceApi: invocationSourceApi(args.telemetryCtx.sourceApi, 'messages'),
-      payload: materializeAffinity(args.affinityMaterialized ? undefined : args.affinity, args.payload, sel.bareModel),
-      // Client headers first, gateway-derived headers second: `inheritedHeaders`
-      // comes from the translation path and is authoritative, so it wins any
-      // name collision with what the caller sent.
-      headers: { ...allowedInboundHeaders(args.inboundHeaders, sel.binding.provider), ...(args.inheritedHeaders ?? {}) },
+      payload: upstreamPayload,
+      headers,
+      sourceApi: 'anthropic',
+      sourceProtocol: invocation.sourceApi,
+      flags: { isStreaming: invocation.payload.stream === true },
+      signal: downstreamAbortSignal,
     }
-    const chain: ReadonlyArray<MessagesInterceptor> = args.interceptors ?? messagesInterceptors
-
-    let upstreamResp: ProviderResponse | undefined
-
-    const preservesFormat = responsesFormatGuard(invocation.sourceApi, invocation.endpoint, invocation.payload)
-
-    const terminal = async (): Promise<LlmExecuteResult<ProtocolFrame<MessagesStreamEvent>>> => {
-      const upstreamPayload = await sel.translator.translateRequest(invocation.payload, {
-        signal: downstreamAbortSignal ?? new AbortController().signal,
-      })
-      if (!preservesFormat(upstreamPayload)) {
-        return llmInternalErrorResult(400, new TranslatorValidationError(responsesFormatMismatchMessage, 'text.format'), undefined, 'translator-validation')
-      }
-      const headers = new Headers({ 'content-type': 'application/json' })
-      for (const [k, v] of Object.entries(invocation.headers)) headers.set(k, v)
-      const providerReq: ProviderRequest = {
-        beforeInference: affinityFence(affinityExecution),
-        endpoint: 'messages',
-        payload: upstreamPayload,
-        headers,
-        sourceApi: 'anthropic',
-        sourceProtocol: invocation.sourceApi,
-        flags: { isStreaming: invocation.payload.stream === true },
-        signal: downstreamAbortSignal,
-      }
-      const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
-      const publicModel = sel.bareModel
-      const observedFetch = withUpstreamProtection(protectionIdentity(telemetryCtx, bindingForTelemetry.upstream, publicModel), request => sel.binding.provider.fetch(request))
-      upstreamResp = await fetchWithPerformance(telemetryCtx.metrics, "messages", providerReq, () => fetchAffinityUpstream(affinityExecution, providerReq, observedFetch))
-      if (upstreamResp.status >= 200 && upstreamResp.status < 300) acceptAffinityExecution(affinityExecution, upstreamResp)
-      const execution = upstreamResp.execution ? Object.freeze({ ...upstreamResp.execution }) : undefined
-      const providerModelKey = execution?.modelKey ?? initialProviderModelKey(bindingForTelemetry, publicModel)
-      if (upstreamResp.status < 200 || upstreamResp.status >= 300) {
-        const errResp = new Response(upstreamResp.body, { status: upstreamResp.status, headers: upstreamResp.headers })
-        const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-        return await readUpstreamError(errResp, performance)
-      }
-      if (!upstreamResp.body) {
-        const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-        return llmInternalErrorResult(502, new Error('upstream returned empty body'), performance)
-      }
-      // Streaming branch: parse the upstream SSE body as messages frames.
-      // Non-streaming branch: buffer JSON, then synthesise frames so respond.ts
-      // can run identical telemetry plumbing in both paths. Either way the
-      // output is funnelled through `withUpstreamTelemetry({protocol: 'messages'})`
-      // so terminal-frame classification picks up `message_stop` (success)
-      // / `error` (failed).
-      const isClientStreaming = invocation.payload.stream === true
-      const upstreamContentType = upstreamResp.headers.get('content-type') ?? ''
-      const upstreamLooksJson = !upstreamContentType.includes('text/event-stream') && (!isClientStreaming || upstreamContentType.includes('application/json'))
-
-      let frames: AsyncIterable<ProtocolFrame<MessagesStreamEvent>>
-      if (upstreamLooksJson) {
-        // JSON.parse failures land in the outer try/catch below — they surface
-        // as an internal-error result populated with `performance` ctx.
-        const json = await readUpstreamMessagesJson(upstreamResp.body)
-        observeUpstreamJson(upstreamResp, json)
-        frames = synthesizeMessagesFramesFromJson(json)
-      } else {
-        frames = parseMessagesStream(upstreamResp.body, downstreamAbortSignal !== undefined ? { signal: downstreamAbortSignal } : {})
-      }
-      frames = selectedTierFrames("messages", frames, execution?.serviceTier)
-      const { events: decorated } = withUpstreamTelemetry(observeUpstreamFrames(upstreamResp, frames, upstreamLooksJson), {
-        abortSignal: downstreamAbortSignal,
-        onFailure: abortUpstream,
-        protocol: 'messages',
-      })
-      const identityInput = { incomingModel: telemetryCtx.incomingModel, publicModel }
-      const modelIdentity = telemetryModelIdentity(bindingForTelemetry, providerModelKey, identityInput, execution)
+    const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
+    const publicModel = sel.bareModel
+    const observedFetch = withUpstreamProtection(protectionIdentity(telemetryCtx, bindingForTelemetry.upstream, publicModel), request => sel.binding.provider.fetch(request))
+    upstreamResp = await fetchWithPerformance(telemetryCtx.metrics, "messages", providerReq, () => fetchAffinityUpstream(affinityExecution, providerReq, observedFetch))
+    if (upstreamResp.status >= 200 && upstreamResp.status < 300) acceptAffinityExecution(affinityExecution, upstreamResp)
+    const execution = upstreamResp.execution ? Object.freeze({ ...upstreamResp.execution }) : undefined
+    const providerModelKey = execution?.modelKey ?? initialProviderModelKey(bindingForTelemetry, publicModel)
+    if (upstreamResp.status < 200 || upstreamResp.status >= 300) {
+      const errResp = new Response(upstreamResp.body, { status: upstreamResp.status, headers: upstreamResp.headers })
       const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-      return { ...llmEventResult(
-        decorated,
-        modelIdentity,
-        performance,
-        undefined,
-        undefined,
-        undefined,
-        modelIdentityResolver(bindingForTelemetry, identityInput, execution),
-      ), discardProducer: upstreamBodyDisposal(upstreamResp.body) }
+      return await readUpstreamError(errResp, performance)
     }
+    if (!upstreamResp.body) {
+      const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+      return llmInternalErrorResult(502, new Error('upstream returned empty body'), performance)
+    }
+    // Streaming branch: parse the upstream SSE body as messages frames.
+    // Non-streaming branch: buffer JSON, then synthesise frames so respond.ts
+    // can run identical telemetry plumbing in both paths. Either way the
+    // output is funnelled through `withUpstreamTelemetry({protocol: 'messages'})`
+    // so terminal-frame classification picks up `message_stop` (success)
+    // / `error` (failed).
+    const isClientStreaming = invocation.payload.stream === true
+    const upstreamContentType = upstreamResp.headers.get('content-type') ?? ''
+    const upstreamLooksJson = !upstreamContentType.includes('text/event-stream') && (!isClientStreaming || upstreamContentType.includes('application/json'))
 
-    try {
-      // Empty interceptor chain falls straight through to terminal. The
-      // signature is kept aligned with chat-completions so future stream
-      // interceptors plug in without re-shuffling attempt.ts.
-      if (chain.length === 0) return await terminal()
-      const chainCtx: RequestContext = { ...args.ctx, targetEndpoint: sel.targetEndpoint, upstreamKind: sel.binding.kind }
-      return await runInterceptors(invocation, chainCtx, chain, terminal)
-    } catch (err) {
-      if (upstreamResp?.body) void upstreamResp.body.cancel().catch(() => {})
-      const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
-      const publicModel = sel.bareModel
-      const providerModelKey = initialProviderModelKey(bindingForTelemetry, publicModel)
-      const performance = upstreamPerformanceContext(args.telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
-      // HTTPError is the legacy provider contract for upstream non-2xx; the
-      // ProviderResponse-based branch above already covers the new contract,
-      // but we keep this guard for providers that still throw.
-      if (err instanceof HTTPError) return await readUpstreamError(err.response, performance)
-      return llmInternalErrorResult(502, err instanceof Error ? err : new Error(String(err)), performance)
+    let frames: AsyncIterable<ProtocolFrame<MessagesStreamEvent>>
+    if (upstreamLooksJson) {
+      // JSON.parse failures land in the outer try/catch below — they surface
+      // as an internal-error result populated with `performance` ctx.
+      const json = await readUpstreamMessagesJson(upstreamResp.body)
+      observeUpstreamJson(upstreamResp, json)
+      frames = synthesizeMessagesFramesFromJson(json)
+    } else {
+      frames = parseMessagesStream(upstreamResp.body, downstreamAbortSignal !== undefined ? { signal: downstreamAbortSignal } : {})
     }
-  },
+    frames = selectedTierFrames("messages", frames, execution?.serviceTier)
+    const { events: decorated } = withUpstreamTelemetry(observeUpstreamFrames(upstreamResp, frames, upstreamLooksJson), {
+      abortSignal: downstreamAbortSignal,
+      onFailure: abortUpstream,
+      protocol: 'messages',
+    })
+    const identityInput = { incomingModel: telemetryCtx.incomingModel, publicModel }
+    const modelIdentity = telemetryModelIdentity(bindingForTelemetry, providerModelKey, identityInput, execution)
+    const performance = upstreamPerformanceContext(telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+    return { ...llmEventResult(
+      decorated,
+      modelIdentity,
+      performance,
+      undefined,
+      undefined,
+      undefined,
+      modelIdentityResolver(bindingForTelemetry, identityInput, execution),
+    ), discardProducer: upstreamBodyDisposal(upstreamResp.body) }
+  }
+
+  try {
+    // Empty interceptor chain falls straight through to terminal. The
+    // signature is kept aligned with chat-completions so future stream
+    // interceptors plug in without re-shuffling attempt.ts.
+    if (chain.length === 0) return await terminal()
+    const chainCtx: RequestContext = { ...args.ctx, targetEndpoint: sel.targetEndpoint, upstreamKind: sel.binding.kind }
+    return await runInterceptors(invocation, chainCtx, chain, terminal)
+  } catch (err) {
+    if (upstreamResp?.body) void upstreamResp.body.cancel().catch(() => {})
+    const bindingForTelemetry = sel.binding as unknown as AttemptBindingShape
+    const publicModel = sel.bareModel
+    const providerModelKey = initialProviderModelKey(bindingForTelemetry, publicModel)
+    const performance = upstreamPerformanceContext(args.telemetryCtx, bindingForTelemetry, providerModelKey, publicModel)
+    // HTTPError is the legacy provider contract for upstream non-2xx; the
+    // ProviderResponse-based branch above already covers the new contract,
+    // but we keep this guard for providers that still throw.
+    if (err instanceof HTTPError) return await readUpstreamError(err.response, performance)
+    return llmInternalErrorResult(502, err instanceof Error ? err : new Error(String(err)), performance)
+  }
+}
+
+export const messagesAttempt = {
+  /** One attempt per eligible candidate until one answers; see candidate-failover.ts. */
+  generate: (args: MessagesAttemptArgs): Promise<MessagesAttemptResult> =>
+    generateWithCandidateFailover(args, defaultSelectBinding, generateMessagesOnce, args.ctx.downstreamAbortSignal),
 }

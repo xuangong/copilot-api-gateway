@@ -10,6 +10,11 @@ export type FetchLike = ((url: string, init: RequestInit) => Promise<Response>) 
 
 export interface FetchOptions extends RequestInit {
   maxRetries?: number
+  /** Retry 429 on the same target (default true). A caller that fails over to
+   * another account instead must not hammer the one that is rate-limited. */
+  retryRateLimited?: boolean
+  /** Retry after a timeout (default true). The request may already have run. */
+  retryTimeout?: boolean
   retryDelay?: number
   timeout?: number
   // Named `fetchImpl`, not `fetcher`: Cloudflare's RequestInit already declares
@@ -66,7 +71,7 @@ export async function fetchWithRetry(
   input: string | URL,
   init?: FetchOptions,
 ): Promise<Response> {
-  const { maxRetries = 3, retryDelay = 1000, timeout, fetchImpl = fetch, onRetry, ...requestInit } = init ?? {}
+  const { maxRetries = 3, retryDelay = 1000, timeout, fetchImpl = fetch, onRetry, retryRateLimited = true, retryTimeout = true, ...requestInit } = init ?? {}
   const lifetime = (fetchImpl as FetchLike).signal
   const callerSignal = lifetime && init?.signal ? AbortSignal.any([lifetime, init.signal]) : lifetime ?? init?.signal
 
@@ -96,7 +101,7 @@ export async function fetchWithRetry(
       }
 
       if (response.status === 429 || response.status >= 500) {
-        if (attempt === maxRetries) {
+        if (attempt === maxRetries || (response.status === 429 && !retryRateLimited)) {
           console.log(`[fetch] Failed after ${attempt + 1} attempts: HTTP ${response.status}`)
           return response
         }
@@ -115,10 +120,10 @@ export async function fetchWithRetry(
       const isTimeout = timeoutController?.signal.aborted === true
       const errMsg = isTimeout ? `timeout after ${timeout}ms` : (error instanceof Error ? error.message : String(error))
 
-      if (attempt === maxRetries) {
+      if (attempt === maxRetries || (isTimeout && !retryTimeout)) {
         console.log(`[fetch] Failed after ${attempt + 1} attempts: ${errMsg}`)
         if (isTimeout) {
-          throw timeoutError(`Request timeout after ${timeout}ms (${maxRetries + 1} attempts)`)
+          throw timeoutError(`Request timeout after ${timeout}ms (${attempt + 1} attempts)`)
         }
         throw error
       }
