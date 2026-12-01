@@ -18,6 +18,7 @@ import {
   geminiFunctionResponsePart,
   geminiInlineMedia,
   geminiPartKind,
+  isGeminiToolResultTurn,
   geminiPartText,
   geminiReasoningEffort,
   geminiText,
@@ -144,7 +145,11 @@ const buildAssistantMessage = (
   content.parts.forEach((part, partIndex) => {
     reasoningOpaque = appendOpaque(reasoningOpaque, part.thoughtSignature)
 
-    const kind = geminiPartKind(part)
+    // reasoning_opaque now carries the signature for the whole turn. Gemini signs
+    // the content it belongs to (a functionCall or text Part, as the affinity
+    // egress also emits it), so classify that content without its signature.
+    const { thoughtSignature: _signature, ...unsigned } = part
+    const kind = geminiPartKind(part.functionCall !== undefined || typeof part.text === 'string' ? unsigned : part)
     switch (kind) {
       case null:
         return
@@ -314,6 +319,10 @@ export function translateGeminiToChat(
   payload.contents?.forEach((content, turnIndex) => {
     switch (content.role) {
       case 'model': {
+        if (isGeminiToolResultTurn(content)) {
+          request.messages.push(...buildUserMessages(content, turnIndex, unmatchedToolCallIds))
+          return
+        }
         const message = buildAssistantMessage(content, turnIndex, unmatchedToolCallIds)
         if (message) request.messages.push(message)
         return

@@ -208,4 +208,15 @@ describe('gemini-via-responses :: structured output', () => {
     const out = translateGeminiToResponses({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { responseMimeType: 'application/json', responseSchema: schema } } as never, { model: 'gpt-x' }) as unknown as { text?: { format?: Record<string, unknown> } }
     expect(out.text?.format).toEqual({ type: 'json_schema', name: 'gemini_response', schema })
   })
+
+  it('translates a model-role turn of only functionResponse Parts as function_call_output', () => {
+    const out = run({
+      contents: [
+        user({ text: 'run it' }),
+        { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'run', args: {} } }] },
+        { role: 'model', parts: [{ functionResponse: { id: 'call_1', name: 'run', response: { ok: true } } }] },
+      ],
+    })
+    expect(out.input.at(-1)).toMatchObject({ type: 'function_call_output', call_id: 'call_1', output: '{"ok":true}' })
+  })
 })

@@ -122,16 +122,21 @@ test("Gemini Messages bridge preserves signed thought companion and tool ID in b
 
 import { guardAffinityFrames } from "../../src/shared/affinity/egress.ts"
 import { MAX_AFFINITY_PAYLOAD_BYTES } from "../../src/shared/affinity/carrier.ts"
-import { selectAffinityCandidate } from "../../src/data-plane/shared/affinity-request.ts"
+import { materializeAffinity, selectAffinityCandidate } from "../../src/data-plane/shared/affinity-request.ts"
 import type { LlmModelProvider, LlmProviderBinding } from "@vibe-llm/provider-llm"
 import { translateMessagesToChatSSE } from "../../../translate/src/chat-completions-via-messages/events.ts"
 
-test("required Gemini tool state cannot use any existing hub and never prepares a provider", async () => {
+test("required Gemini tool state replays only through the Chat hub that represents it", async () => {
   let prepares = 0
   const part = await stampAffinityItem("gemini", { functionCall: { id: "a", name: "f", args: {} }, thoughtSignature: "sig" }, target, codec)
   const source = { contents: [{ role: "model", parts: [part] }] }
   const context = { execution: { protocol: "gemini" as const, codec }, analysis: await analyzeAffinityRequest("gemini", source, codec) }
-  for (const endpoint of ["chat_completions", "messages", "responses"] as const) {
+  const chatProvider: LlmModelProvider = { name: "fixture", kind: "custom", supportedEndpoints: ["chat_completions"], getPricingForModelKey: () => null, getModels: async () => ({ object: "list", data: [] }), probe: async () => ({ ok: true }), fetch: async () => { throw new Error("must not infer") }, prepareAffinityExecution: async request => { expect(request.payload).toMatchObject({ messages: [{ role: "assistant", reasoning_opaque: expect.any(String) }] }); return target } }
+  const chat = { binding: { kind: "custom", upstream: "up", enabledFlags: new Set(), model: { id: "m", endpoints: { chat_completions: {} } }, provider: chatProvider } as LlmProviderBinding, targetEndpoint: "chat_completions" as const }
+  const chatContext = { ...context, execution: { ...context.execution } }
+  expect(await selectAffinityCandidate([chat], chatContext, "m")).toBe(chat)
+  expect(materializeAffinity(chatContext, {}, "m")).toEqual({ model: "m", contents: [{ role: "model", parts: [{ functionCall: { id: "a", name: "f", args: {} }, thoughtSignature: "sig" }] }] })
+  for (const endpoint of ["messages", "responses"] as const) {
     const provider: LlmModelProvider = { name: "fixture", kind: "custom", supportedEndpoints: [endpoint], getPricingForModelKey: () => null, getModels: async () => ({ object: "list", data: [] }), probe: async () => ({ ok: true }), fetch: async () => { throw new Error("must not infer") }, prepareAffinityExecution: async () => { prepares++; return target } }
     const binding: LlmProviderBinding = { kind: "custom", upstream: "up", enabledFlags: new Set(), model: { id: "m", endpoints: { [endpoint]: {} } }, provider }
     await expect(selectAffinityCandidate([{ binding, targetEndpoint: endpoint }], context, "m")).rejects.toThrow("No authorized compatible route")
@@ -278,8 +283,13 @@ test("Gemini cannot flatten a signed thought alongside another thought into a di
   expect(() => translateGeminiToChat({ contents: [{ role: "model", parts: [{ thought: true, text: "a", thoughtSignature: "signature" }, { thought: true, text: "b" }] }] }, { model: "m" })).toThrow(TranslatorValidationError)
 })
 
-test("foreign Gemini signatures on non-thought Parts reject unrepresentable state without silently dropping it", () => {
-  expect(() => translateGeminiToChat({ contents: [{ role: "model", parts: [{ functionCall: { id: "a", name: "f", args: {} }, thoughtSignature: "foreign" }] }] }, { model: "m" })).toThrow(TranslatorValidationError)
+test("foreign Gemini signatures on non-thought Parts are carried or rejected, never silently dropped", () => {
+  expect(translateGeminiToChat({ contents: [{ role: "model", parts: [{ functionCall: { id: "a", name: "f", args: {} }, thoughtSignature: "foreign" }] }] }, { model: "m" }))
+    .toMatchObject({ messages: [{ role: "assistant", reasoning_opaque: "foreign" }] })
+  expect(() => translateGeminiToChat({ contents: [{ role: "model", parts: [
+    { functionCall: { id: "a", name: "f", args: {} }, thoughtSignature: "one" },
+    { functionCall: { id: "b", name: "f", args: {} }, thoughtSignature: "two" },
+  ] }] }, { model: "m" })).toThrow(TranslatorValidationError)
 })
 
 test("opaque Chat input cannot select a dialect interceptor that discards its signature", async () => {

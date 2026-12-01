@@ -17,6 +17,7 @@ import {
   geminiFunctionResponsePart,
   geminiInlineMedia,
   geminiPartKind,
+  isGeminiToolResultTurn,
   geminiPartText,
   geminiReasoningEffort,
   geminiReasoningId,
@@ -291,7 +292,9 @@ export function translateGeminiToResponses(
   payload.contents?.forEach((content, turnIndex) => {
     switch (content.role) {
       case 'model':
-        request.input.push(...buildAssistantInputItems(content, turnIndex, unmatchedToolCallIds))
+        request.input.push(...(isGeminiToolResultTurn(content)
+          ? buildUserInputItems(content, turnIndex, unmatchedToolCallIds)
+          : buildAssistantInputItems(content, turnIndex, unmatchedToolCallIds)))
         return
       case 'user':
       case undefined:

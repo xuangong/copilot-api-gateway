@@ -61,7 +61,7 @@ export async function selectAffinityCandidate<T extends Candidate>(candidates: r
     return undefined
   }
   const execution = affinity.execution
-  const prepared: Array<{ candidate: MaterializedCandidate<T>; target: AffinityExecutionTarget | undefined }> = []
+  const prepared: Array<{ candidate: MaterializedCandidate<T>; target: AffinityExecutionTarget | undefined; native: boolean }> = []
   for (const candidate of candidates) {
     options.signal?.throwIfAborted()
     if (["responses", "messages"].includes(execution.protocol) && candidate.targetEndpoint === "chat_completions") continue
@@ -69,7 +69,12 @@ export async function selectAffinityCandidate<T extends Candidate>(candidates: r
     // state must never reach that lossy interceptor as an apparently exact route.
     const flags = new Set(candidate.binding.enabledFlags ?? [])
     if (candidate.targetEndpoint === "chat_completions" && (flags.has("reasoning-content-dialect") || flags.has("vendor-deepseek"))) continue
-    if (affinity.analysis.hasRequiredOwned && candidate.targetEndpoint !== execution.protocol) continue
+    // Required owned state stays on native routes, except Gemini via Chat: no hub
+    // serves Gemini natively (e.g. Copilot's Gemini models are chat_completions-only),
+    // so that state was issued through this translation, which carries the
+    // signature losslessly as reasoning_opaque and back.
+    if (affinity.analysis.hasRequiredOwned && candidate.targetEndpoint !== execution.protocol
+      && !(execution.protocol === "gemini" && candidate.targetEndpoint === "chat_completions")) continue
     const translator = getTranslator(execution.protocol, candidate.targetEndpoint)
     if (!translator) continue
     const selected = await ready(candidate)
@@ -94,14 +99,17 @@ export async function selectAffinityCandidate<T extends Candidate>(candidates: r
       const localTarget = await selected.binding.provider.prepareAffinityExecution?.(request)
       const codec = execution.codec ?? await execution.loadCodec?.()
       const target = localTarget && codec ? await codec.targetForSharing(localTarget) : localTarget
-      prepared.push({ candidate: selected, target })
+      prepared.push({ candidate: selected, target, native: candidate.targetEndpoint === execution.protocol })
     } catch (error) {
       if (options.signal?.aborted) throw error
       // Unprovable execution/representation never grants a route for owned state.
 
     }
   }
-  const first = affinity.analysis.rankAuthorizedCandidates(prepared, value => value.target)[0]
+  // A native route is preferred; a translated one is still bound to the issuing
+  // upstream by the target match.
+  const rank = (entries: typeof prepared) => affinity.analysis.rankAuthorizedCandidates(entries, value => value.target)[0]
+  const first = affinity.analysis.hasRequiredOwned ? rank(prepared.filter(entry => entry.native)) ?? rank(prepared) : rank(prepared)
   if (!first) {
     throw new AffinityRoutingUnavailableError()
   }

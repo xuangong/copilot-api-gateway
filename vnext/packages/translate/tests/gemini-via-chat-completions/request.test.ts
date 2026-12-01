@@ -226,4 +226,27 @@ describe('gemini-via-chat-completions :: request', () => {
     ;(out.stop as string[]).push('y')
     expect(payload).toEqual(snapshot)
   })
+
+  it('carries a signature on a functionCall Part as reasoning_opaque', () => {
+    const out = run({
+      contents: [
+        user({ text: 'run it' }),
+        { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'run', args: { a: 1 } }, thoughtSignature: 'SIG' }] },
+        user({ functionResponse: { id: 'call_1', name: 'run', response: { ok: true } } }),
+      ],
+    })
+    expect(out.messages[1]).toEqual({ role: 'assistant', content: null, reasoning_opaque: 'SIG',
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'run', arguments: '{"a":1}' } }] })
+  })
+
+  it('translates a model-role turn of only functionResponse Parts as tool messages', () => {
+    const out = run({
+      contents: [
+        user({ text: 'run it' }),
+        { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'run', args: {} } }] },
+        { role: 'model', parts: [{ functionResponse: { id: 'call_1', name: 'run', response: { ok: true } } }] },
+      ],
+    })
+    expect(out.messages.slice(2)).toEqual([{ role: 'tool', tool_call_id: 'call_1', content: '{"ok":true}' }])
+  })
 })

@@ -80,6 +80,12 @@ const GEMINI_PART_FIELD_TO_KIND: Record<GeminiPartDataField, GeminiPartKind> = {
 
 const GEMINI_PART_DATA_FIELDS = Object.keys(GEMINI_PART_FIELD_TO_KIND) as GeminiPartDataField[]
 
+/** Some clients (e.g. Antigravity) send tool results as a `model`-role turn made
+ * only of functionResponse Parts. Native Gemini accepts that; translate it as the
+ * tool-result turn it is. */
+export const isGeminiToolResultTurn = (content: GeminiContent): boolean =>
+  content.parts.length > 0 && content.parts.every(part => part.functionResponse !== undefined)
+
 export const geminiPartKind = (part: GeminiPart): GeminiPartKind | null => {
   if (typeof part.thoughtSignature === "string" && (part.thought !== true || typeof part.text !== "string")) {
     throw new TranslatorValidationError("This signed Gemini Part cannot be represented by the available upstream protocols.", "contents.parts")
