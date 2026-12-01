@@ -119,6 +119,12 @@ export const OPTIONAL_FLAGS = [
     defaultFor: [],
   },
   {
+    id: "openai-responses-null-unresolved-function-call-namespace",
+    label: "Mark unresolved namespaced function calls",
+    description: "When a replayed Responses `function_call` names a tool declared only inside a tool namespace, send it with an explicit `namespace: null`. Copilot Responses otherwise rejects every later turn of that conversation with HTTP 400 (github/copilot-cli#5400).",
+    defaultFor: ["copilot", "azure", "custom", "codex"],
+  },
+  {
     id: "strip-prompt-cache-key",
     label: "Strip `prompt_cache_key` from /responses",
     description: "Drop the top-level `prompt_cache_key` request argument before it reaches the upstream. OpenAI-native and truly OpenAI-compatible Responses upstreams accept it for prefix-cache attribution; upstreams that validate unknown arguments strictly (Azure DeepSeek, etc.) answer 400. Opt-in.",

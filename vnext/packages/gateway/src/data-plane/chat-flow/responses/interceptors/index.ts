@@ -14,6 +14,7 @@ import { withVendorQwenResponsesNormalize } from './with-vendor-qwen-normalized'
 import { withResponsesCompactShim } from './with-responses-compact-shim'
 import { withImageGenerationToolInjected } from './with-image-generation-tool-injected'
 import { withEmptyToolsToolChoiceNone } from './with-empty-tools-tool-choice-none'
+import { withUnresolvedFunctionCallNamespaceNulled } from './with-unresolved-function-call-namespace-nulled'
 
 export type { ResponsesInterceptor } from './types'
 export { withResponsesServerToolShim } from './server-tool-shim'
@@ -43,6 +44,10 @@ export { withResponsesServerToolShim } from './server-tool-shim'
 //   - `withPromptCacheKeyStripped` drops top-level `prompt_cache_key` under
 //     the `strip-prompt-cache-key` flag so upstreams that reject unknown
 //     request arguments (Azure DeepSeek, etc.) don't 400.
+//   - `withUnresolvedFunctionCallNamespaceNulled` marks a replayed bare
+//     `function_call` whose tool was declared only inside a namespace with
+//     `namespace: null`, which Copilot otherwise rejects on every later turn.
+//     Flag-gated (`openai-responses-null-unresolved-function-call-namespace`).
 //   - `withImageGenerationToolInjected` declares the hosted
 //     `image_generation` tool for API callers that render the resulting
 //     items themselves and would rather not repeat the declaration. Must sit
@@ -73,6 +78,7 @@ export const responsesInterceptors: readonly ResponsesInterceptor[] = [
   withResponsesCollaborationShim,
   withToolArgumentWhitespaceAborted,
   withPromptCacheKeyStripped,
+  withUnresolvedFunctionCallNamespaceNulled,
   withStoreForcedFalse,
   withImageGenerationToolInjected,
   withResponsesServerToolShim([webSearchServerTool, imageGenerationServerTool], defaultPrivatePayloadStore),
