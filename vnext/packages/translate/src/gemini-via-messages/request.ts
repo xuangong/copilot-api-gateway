@@ -1,3 +1,4 @@
+import { geminiFunctionParameters, geminiResponseSchema } from '../shared/gemini-via/schema.ts'
 import { translateGeminiToChat as translateSignedGeminiToChat } from '../gemini-via-chat-completions/request.ts'
 import { geminiInlineMedia, geminiThinkingLevelEffort } from '../shared/gemini-via/gemini.ts'
 import type { GeminiPayload as StructuredGeminiPayload } from '../shared/gemini-via/types.ts'
@@ -51,6 +52,7 @@ interface GeminiGenerationConfig {
   candidateCount?: number
   responseMimeType?: string
   responseSchema?: Record<string, unknown>
+  responseJsonSchema?: unknown
   thinkingConfig?: GeminiThinkingConfig
 }
 
@@ -58,6 +60,7 @@ interface GeminiFunctionDeclaration {
   name: string
   description?: string
   parameters?: Record<string, unknown>
+  parametersJsonSchema?: unknown
 }
 
 interface GeminiToolGroup {
@@ -162,10 +165,8 @@ function translateTools(groups: GeminiToolGroup[] | undefined): ChatTool[] | und
   const out: ChatTool[] = []
   for (const g of groups) {
     for (const fn of g.functionDeclarations ?? []) {
-      const params =
-        fn.parameters && Object.keys(fn.parameters).length > 0
-          ? structuredClone(fn.parameters)
-          : { type: 'object', properties: {} }
+      const declared = geminiFunctionParameters(fn)
+      const params = declared && Object.keys(declared).length > 0 ? declared : { type: 'object', properties: {} }
       out.push({
         type: 'function',
         function: {
@@ -228,10 +229,11 @@ function translateGeminiToChat(payload: GeminiPayload, model: string): ChatPaylo
   if (tools) out.tools = tools
   if (toolChoice) out.tool_choice = toolChoice
   if (effort !== undefined) out.reasoning_effort = effort
-  if (genCfg.responseSchema) {
+  const responseSchema = geminiResponseSchema(genCfg)
+  if (responseSchema) {
     out.response_format = {
       type: 'json_schema',
-      json_schema: { name: 'gemini_response', strict: true, schema: structuredClone(genCfg.responseSchema) },
+      json_schema: { name: 'gemini_response', strict: true, schema: responseSchema },
     }
   } else if (genCfg.responseMimeType === 'application/json') {
     out.response_format = { type: 'json_object' }

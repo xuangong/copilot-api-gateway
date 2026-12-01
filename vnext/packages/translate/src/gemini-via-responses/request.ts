@@ -9,6 +9,7 @@
  * already used by `chat-completions-via-responses`) and the result is cast
  * to ResponsesPayload at the boundary.
  */
+import { geminiFunctionParameters, geminiResponseSchema } from '../shared/gemini-via/schema.ts'
 import type { ResponsesPayload } from '@vibe-llm/protocols/responses'
 import {
   geminiFunctionCallingIntent,
@@ -238,11 +239,12 @@ const applyGenerationConfig = (
   if (generationConfig.temperature !== undefined) request.temperature = generationConfig.temperature
   if (generationConfig.topP !== undefined) request.top_p = generationConfig.topP
 
-  if (generationConfig.responseSchema !== undefined) {
+  const responseSchema = geminiResponseSchema(generationConfig)
+  if (responseSchema !== undefined) {
     request.text = {
       // Responses takes the schema flat on text.format, unlike Chat's nested `json_schema`.
       // https://platform.openai.com/docs/api-reference/responses/create#responses-create-text
-      format: { type: 'json_schema', name: 'gemini_response', schema: structuredClone(generationConfig.responseSchema) },
+      format: { type: 'json_schema', name: 'gemini_response', schema: responseSchema },
     }
   } else if (generationConfig.responseMimeType === 'application/json') {
     request.text = { format: { type: 'json_object' } }
@@ -264,7 +266,7 @@ const buildTools = (payload: GeminiPayload): ResponsesTool[] | undefined => {
     type: 'function' as const,
     name: declaration.name,
     ...(declaration.description !== undefined ? { description: declaration.description } : {}),
-    parameters: structuredClone(declaration.parameters) ?? { type: 'object', properties: {} },
+    parameters: geminiFunctionParameters(declaration) ?? { type: 'object', properties: {} },
     strict: false,
   }))
   // `googleSearch` / `googleSearchRetrieval` → the Responses hosted web search,

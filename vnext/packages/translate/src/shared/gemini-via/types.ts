@@ -47,6 +47,7 @@ export interface GeminiGenerationConfig {
   seed?: number
   responseMimeType?: string
   responseSchema?: unknown
+  responseJsonSchema?: unknown
   thinkingConfig?: GeminiThinkingConfig
 }
 
@@ -77,6 +78,7 @@ export interface GeminiFunctionDeclaration {
   name: string
   description?: string
   parameters?: Record<string, unknown>
+  parametersJsonSchema?: unknown
 }
 
 export interface GeminiSafetySetting {

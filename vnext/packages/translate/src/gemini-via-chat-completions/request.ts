@@ -10,6 +10,7 @@
  * and gemini-via-responses). `reasoning_text` / `reasoning_opaque` are
  * tolerated by the loose ChatPayload schema.
  */
+import { geminiFunctionParameters, geminiResponseSchema } from '../shared/gemini-via/schema.ts'
 import type { ChatPayload } from '@vibe-llm/protocols/chat'
 import {
   geminiFunctionCallingIntent,
@@ -275,10 +276,11 @@ const applyGenerationConfig = (
   if (generationConfig.frequencyPenalty !== undefined) request.frequency_penalty = generationConfig.frequencyPenalty
   if (generationConfig.seed !== undefined) request.seed = generationConfig.seed
 
-  if (generationConfig.responseSchema !== undefined) {
+  const responseSchema = geminiResponseSchema(generationConfig)
+  if (responseSchema !== undefined) {
     request.response_format = {
       type: 'json_schema',
-      json_schema: { name: 'gemini_response', schema: structuredClone(generationConfig.responseSchema) },
+      json_schema: { name: 'gemini_response', schema: responseSchema },
     }
   } else if (generationConfig.responseMimeType === 'application/json') {
     request.response_format = { type: 'json_object' }
@@ -289,14 +291,17 @@ const applyGenerationConfig = (
 }
 
 const buildTools = (payload: GeminiPayload): ChatTool[] | undefined => {
-  const tools = geminiFunctionDeclarations(payload, 'any').map(declaration => ({
-    type: 'function' as const,
-    function: {
-      name: declaration.name,
-      ...(declaration.description !== undefined ? { description: declaration.description } : {}),
-      ...(declaration.parameters !== undefined ? { parameters: structuredClone(declaration.parameters) } : {}),
-    },
-  }))
+  const tools = geminiFunctionDeclarations(payload, 'any').map(declaration => {
+    const parameters = geminiFunctionParameters(declaration)
+    return {
+      type: 'function' as const,
+      function: {
+        name: declaration.name,
+        ...(declaration.description !== undefined ? { description: declaration.description } : {}),
+        ...(parameters !== undefined ? { parameters } : {}),
+      },
+    }
+  })
   return tools.length ? tools : undefined
 }
 
