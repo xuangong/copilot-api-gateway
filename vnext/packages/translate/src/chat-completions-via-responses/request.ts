@@ -20,6 +20,7 @@
  *  - `max_tokens` (or `fallbackMaxOutputTokens` option) maps to
  *    `max_output_tokens`.
  */
+import { chatResponseFormatToText, copySharedOpenAISettings } from '../shared/passthrough-settings.ts'
 import type { ChatPayload } from '@vibe-llm/protocols/chat'
 import type { ResponsesPayload } from '@vibe-llm/protocols/responses'
 import { chatReasoningText } from '../shared/chat-reasoning-text.ts'
@@ -60,7 +61,9 @@ function partsToContent(parts: unknown[]): Array<{ type: string; text?: string; 
       // Responses carries the url in `image_url`, not `text` — an upstream
       // rejects the latter with "image_url is required for content type
       // image_url".
-      if (url) out.push({ type: 'input_image', image_url: url, detail: 'auto' })
+      const requested = typeof part.image_url === 'object' ? (part.image_url as { detail?: unknown } | undefined)?.detail : undefined
+      const detail = typeof requested === 'string' ? requested : 'auto'
+      if (url) out.push({ type: 'input_image', image_url: url, detail })
     }
   }
   return out
@@ -230,7 +233,13 @@ export function translateChatToResponses(
   }
   const tc = translateToolChoice(payload.tool_choice)
   if (tc !== undefined) target.tool_choice = tc
-  const cap = payload.max_tokens ?? options?.fallbackMaxOutputTokens
+  const settings = payload as unknown as Record<string, unknown>
+  const cap = payload.max_tokens ?? (typeof settings.max_completion_tokens === 'number' ? settings.max_completion_tokens : undefined) ?? options?.fallbackMaxOutputTokens
   if (cap !== undefined) target.max_output_tokens = cap
+  copySharedOpenAISettings(settings, target)
+  const format = chatResponseFormatToText(settings.response_format)
+  if (format || typeof settings.verbosity === 'string') {
+    target.text = { ...(format ? { format } : {}), ...(typeof settings.verbosity === 'string' ? { verbosity: settings.verbosity } : {}) }
+  }
   return { target: target as unknown as ResponsesPayload }
 }

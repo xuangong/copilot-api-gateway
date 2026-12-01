@@ -18,6 +18,7 @@
  *    their contiguous text-only tool results in a user message.
  *  - `max_output_tokens` maps to `max_tokens`.
  */
+import { copySharedOpenAISettings } from '../shared/passthrough-settings.ts'
 import type { ChatPayload } from '@vibe-llm/protocols/chat'
 import type { ResponsesPayload } from '@vibe-llm/protocols/responses'
 
@@ -210,6 +211,9 @@ export function translateResponsesToChat(source: ResponsesPayload): ResponsesToC
   if (tools) target.tools = tools
   const tc = translateToolChoice(selected.choice)
   if (tc !== undefined) target.tool_choice = tc
+  copySharedOpenAISettings(payload as unknown as Record<string, unknown>, target)
+  const verbosity = (payload.text as { verbosity?: unknown } | undefined)?.verbosity
+  if (typeof verbosity === 'string') target.verbosity = verbosity
 
   return { target: target as unknown as ChatPayload, toolMapping }
 }
