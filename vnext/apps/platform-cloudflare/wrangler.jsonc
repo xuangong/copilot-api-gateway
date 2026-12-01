@@ -10,6 +10,11 @@
   ],
   "triggers": { "crons": ["* * * * *"] },
   "placement": { "mode": "smart" },
+  // Minified bundle (reference copilot-gateway #653: 4.6 MB → 2.7 MB) for faster
+  // isolate startup and less memory; names are kept (wrangler keep_names default)
+  // and source maps are uploaded so production stack traces stay readable.
+  "minify": true,
+  "upload_source_maps": true,
   "rules": [
     { "type": "Text", "globs": ["**/*.txt"], "fallthrough": true }
   ],
