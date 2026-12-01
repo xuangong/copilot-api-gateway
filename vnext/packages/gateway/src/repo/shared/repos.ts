@@ -61,7 +61,7 @@ import { parseStoredApiKeyUpstreamIds } from "../../shared/api-key-upstreams.ts"
 import { parseStoredApiKeyModelMappings } from "../../shared/api-key-model-mappings.ts"
 import type { ApiKeyId, DeviceCodeToken, GitHubAccountId, InviteCodeId, ResponsesItemId, SessionToken, UpstreamId, UserId } from "../branded-ids.ts"
 import { latencyBucketForMs } from "../../repo/performance-histogram.ts"
-import type { SqlExecutor } from "./executor"
+import type { SqlExecutor, SqlStatement } from "./executor"
 import { BILLING_DIMENSIONS, unitPriceForDimension } from "@vibe-llm/protocols/common"
 import type { BillingDimension, ModelPricing } from "@vibe-llm/protocols/common"
 import { UpstreamGoneError, UpstreamReplacedError, UpstreamContentionError } from "@vibe-core/upstream-repo"
@@ -932,24 +932,30 @@ class SharedUsageRepo implements UsageRepo {
 
   constructor(private x: SqlExecutor) {}
 
+  /**
+   * One request's token dimensions and request count land in a single batch:
+   * one D1 round trip instead of one per dimension, and atomic, so a failure
+   * cannot leave tokens counted without the request (or the reverse).
+   * Adapted from reference copilot-gateway 28432dab4 (#773).
+   */
   async record(r: UsageRecord): Promise<void> {
     const upstream = r.upstream ?? null
     const client = r.client || ""
-    for (const row of dimensionRows(r)) {
-      await this.x.run(
-        `INSERT INTO usage (${USAGE_DIM_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    const statements: SqlStatement[] = dimensionRows(r).map(row => ({
+      sql: `INSERT INTO usage (${USAGE_DIM_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (key_id, incoming_model, model, COALESCE(upstream, ''), model_key, client, hour, dimension) DO UPDATE SET
            tokens = tokens + excluded.tokens,
            unit_price = COALESCE(unit_price, excluded.unit_price)`,
-        [r.keyId, r.incomingModel, r.model, upstream, r.modelKey, client, r.hour, row.dimension, row.tokens, row.unitPrice],
-      )
-    }
-    await this.x.run(
-      `INSERT INTO usage_requests (${USAGE_REQ_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      binds: [r.keyId, r.incomingModel, r.model, upstream, r.modelKey, client, r.hour, row.dimension, row.tokens, row.unitPrice],
+    }))
+    statements.push({
+      sql: `INSERT INTO usage_requests (${USAGE_REQ_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (key_id, incoming_model, model, COALESCE(upstream, ''), model_key, client, hour) DO UPDATE SET
          requests = requests + excluded.requests`,
-      [r.keyId, r.incomingModel, r.model, upstream, r.modelKey, client, r.hour, r.requests],
-    )
+      binds: [r.keyId, r.incomingModel, r.model, upstream, r.modelKey, client, r.hour, r.requests],
+    })
+    if (this.x.batch) { await this.x.batch(statements); return }
+    for (const statement of statements) await this.x.run(statement.sql, statement.binds)
   }
 
   async set(r: UsageRecord): Promise<void> {
