@@ -230,11 +230,19 @@ const buildCandidate = (
 
   const finishReason = mapFinishReason(choice.finish_reason)
   if (finishReason) {
-    if (state.thoughtText !== undefined || state.pendingThoughtSignature !== undefined) {
+    const toolParts = flushToolCallParts(state)
+    // Gemini signs the first functionCall of a turn that calls tools, and clients
+    // (e.g. Antigravity) rebuild history that way. Signing the thought Part
+    // instead would let the replayed signature land on different content.
+    const [firstTool] = toolParts
+    if (firstTool) {
+      if (state.thoughtText !== undefined) parts.push({ text: state.thoughtText, thought: true })
+      toolParts[0] = signGeminiPart(state, firstTool)
+    } else if (state.thoughtText !== undefined || state.pendingThoughtSignature !== undefined) {
       parts.push(signGeminiPart(state, { text: state.thoughtText ?? '', thought: true }))
-      state.thoughtText = undefined
     }
-    parts.push(...flushToolCallParts(state))
+    state.thoughtText = undefined
+    parts.push(...toolParts)
   }
 
   if (!parts.length && !finishReason) return null

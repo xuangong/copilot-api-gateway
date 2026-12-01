@@ -13,7 +13,7 @@ const cleanup: Array<() => void> = []
 afterEach(() => { for (const close of cleanup.splice(0)) close(); __resetPlatformForTests() })
 const opaque = "native-reasoning-opaque"
 
-async function fixture() {
+async function fixture(firstDelta: Record<string, unknown>) {
   const { db, repo } = setupTestPlatform()
   initSocketDial(bunSocketDial)
   initBackground({ waitUntil: () => {} })
@@ -22,10 +22,7 @@ async function fixture() {
   const sent: Record<string, unknown>[] = []
   const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
     sent.push(await request.json() as Record<string, unknown>)
-    const delta = sent.length === 1
-      ? { role: "assistant", reasoning_opaque: opaque,
-        tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "run_command", arguments: JSON.stringify({ CommandLine: "echo hello" }) } }] }
-      : { role: "assistant", content: "hello" }
+    const delta = sent.length === 1 ? firstDelta : { role: "assistant", content: "hello" }
     const chunk = (choice: Record<string, unknown>, extra: Record<string, unknown> = {}) => `data: ${JSON.stringify({ id: "chat", object: "chat.completion.chunk", created: 0, model: "model", choices: [choice], ...extra })}\n\n`
     return new Response(chunk({ index: 0, delta, finish_reason: null })
       + chunk({ index: 0, delta: {}, finish_reason: sent.length === 1 ? "tool_calls" : "stop" }, { usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })
@@ -43,8 +40,10 @@ async function fixture() {
   return { sent, call: (body: Record<string, unknown>) => fetch(gateway.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, generationConfig: { thinkingConfig: { includeThoughts: true } } }) }) }
 }
 
+const toolCall = (index: number, id: string) => ({ index, id, type: "function", function: { name: "run_command", arguments: JSON.stringify({ CommandLine: "echo hello" }) } })
+
 test("Gemini functionCall state issued via chat_completions translation replays through the same route", async () => {
-  const f = await fixture()
+  const f = await fixture({ role: "assistant", reasoning_opaque: opaque, tool_calls: [toolCall(0, "call_1")] })
   const user = { role: "user", parts: [{ text: "run echo hello" }] }
   const first = await f.call({ contents: [user] })
   expect(first.status).toBe(200)
@@ -58,6 +57,26 @@ test("Gemini functionCall state issued via chat_completions translation replays 
   expect(second.status).toBe(200)
   await second.text()
   expect(f.sent).toHaveLength(2)
+  expect(JSON.stringify(f.sent[1])).toContain(opaque)
+  expect(JSON.stringify(f.sent[1])).not.toContain("vnextAffinityV")
+})
+
+test("a thought-bearing parallel tool turn replays as Antigravity rebuilds it", async () => {
+  const f = await fixture({ role: "assistant", reasoning_text: "plan", reasoning_opaque: opaque, tool_calls: [toolCall(0, "call_1"), toolCall(1, "call_2")] })
+  const user = { role: "user", parts: [{ text: "run echo hello twice" }] }
+  const first = await f.call({ contents: [user] })
+  expect(first.status).toBe(200)
+  const parts = (await first.text()).split("\n").filter(line => line.startsWith("data: "))
+    .flatMap(line => (JSON.parse(line.slice(6)) as { candidates?: Array<{ content?: { parts?: Array<Record<string, unknown>> } }> }).candidates?.[0]?.content?.parts ?? [])
+  const calls = parts.filter(part => part.functionCall !== undefined)
+  expect(calls).toHaveLength(2)
+  expect(calls[0]?.thoughtSignature).toStartWith("vnextAffinityV1A")
+  expect(calls[1]?.thoughtSignature).toBeUndefined()
+  // Antigravity replays the calls (dropping thought text) and their results in model-role turns.
+  const results = { role: "model", parts: ["call_1", "call_2"].map(id => ({ functionResponse: { id, name: "run_command", response: { output: "hello" } } })) }
+  const second = await f.call({ contents: [user, { role: "model", parts: calls }, results] })
+  expect(second.status).toBe(200)
+  await second.text()
   expect(JSON.stringify(f.sent[1])).toContain(opaque)
   expect(JSON.stringify(f.sent[1])).not.toContain("vnextAffinityV")
 })

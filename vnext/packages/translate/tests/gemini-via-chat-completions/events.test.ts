@@ -20,4 +20,20 @@ describe('gemini-via-chat-completions :: events', () => {
     const calls = out.flatMap((e) => e.candidates?.[0]?.content?.parts ?? []).filter((p) => 'functionCall' in (p as object))
     expect(calls).toEqual([{ functionCall: { id: 'call_bash', name: 'bash', args: { command: 'ls' } } }])
   })
+
+  it('signs the first functionCall of a tool turn, as Gemini does, not its thought Part', async () => {
+    const out: Array<{ candidates?: Array<{ content?: { parts?: unknown[] } }> }> = []
+    for await (const e of translateChatToGeminiEvents(fromArray([
+      { id: 'c', model: 'm', choices: [{ index: 0, delta: { reasoning_text: 'plan', reasoning_opaque: 'SIG' }, finish_reason: null }] },
+      chunk([
+        { index: 0, id: 'a', type: 'function', function: { name: 'f', arguments: '{}' } },
+        { index: 1, id: 'b', type: 'function', function: { name: 'g', arguments: '{}' } },
+      ], 'tool_calls'),
+    ]))) out.push(e as never)
+    expect(out.flatMap((e) => e.candidates?.[0]?.content?.parts ?? [])).toEqual([
+      { text: 'plan', thought: true },
+      { functionCall: { id: 'a', name: 'f', args: {} }, thoughtSignature: 'SIG' },
+      { functionCall: { id: 'b', name: 'g', args: {} } },
+    ])
+  })
 })
