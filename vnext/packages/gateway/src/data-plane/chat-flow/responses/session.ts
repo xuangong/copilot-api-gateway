@@ -6,12 +6,15 @@ import { ConfigurationUnavailableError } from "../../../repo/configuration-cache
 import { withRequestSignal } from "../../../shared/request-signal.ts"
 import { openTransportDump } from "../../../shared/dump/accumulator.ts"
 import { startResponsesTurn } from "./serve.ts"
-import type { ResponsesTurn } from "./turn.ts"
+import { isResponsesTurnFailure, type ResponsesTurn } from "./turn.ts"
 import { ResponsesLocalContinuation } from "./local-continuation.ts"
-import { parseResponsesSessionMessage, ResponsesSessionError, responsesSessionErrorEvent, type ResponsesSessionMessage, type ResponsesSessionCreate } from "./session-protocol.ts"
 import {
-  RESPONSES_WS_CLEANUP_TIMEOUT_MS, RESPONSES_WS_DRAIN_TIMEOUT_MS, RESPONSES_WS_MAX_CONTROL_BYTES,
-  RESPONSES_WS_MAX_LOCAL_STATE_BYTES, RESPONSES_WS_MAX_OUTBOUND_FRAME_BYTES, RESPONSES_WS_MAX_TURN_EVENT_BYTES,
+  parseResponsesSessionMessage, ResponsesSessionError, responsesSessionErrorEvent, responsesWebSocketErrorEnvelope,
+  RESPONSES_WS_KEEP_ALIVE_EVENT, type ResponsesSessionMessage, type ResponsesSessionCreate,
+} from "./session-protocol.ts"
+import {
+  RESPONSES_WS_CLEANUP_TIMEOUT_MS, RESPONSES_WS_DRAIN_TIMEOUT_MS, RESPONSES_WS_KEEP_ALIVE_MS, RESPONSES_WS_MAX_CONTROL_BYTES,
+  RESPONSES_WS_MAX_FINISHED_IDS, RESPONSES_WS_MAX_LOCAL_STATE_BYTES, RESPONSES_WS_MAX_OUTBOUND_FRAME_BYTES, RESPONSES_WS_MAX_TURN_EVENT_BYTES,
   RESPONSES_WS_SEND_HIGH_WATER_BYTES, RESPONSES_WS_UNOBSERVABLE_LIFETIME_BYTES, utf8Bytes,
 } from "./session-limits.ts"
 
@@ -44,6 +47,30 @@ export interface ResponsesSession {
 }
 
 const invalidAuth = () => new ResponsesSessionError(401, "invalid_api_key", "Invalid API key or session.", 1008)
+// A later turn's rejection answers that turn; the socket stays open, as in the reference gateway.
+const turnAuthFailure = (eventId?: string) => new ResponsesSessionError(401, "invalid_api_key", "Invalid API key.", undefined, eventId)
+
+/** One sequence space per turn: a keep-alive or interrupt acknowledgement takes
+ * a real slot and every later event shifts past it. Upstream numbering is left
+ * untouched until the first slot is taken. */
+interface DownstreamSequence {
+  renumber<T extends Record<string, unknown>>(event: T): T
+  take(): number
+}
+function downstreamSequence(): DownstreamSequence {
+  let shift = 0
+  let next = 0
+  return {
+    renumber(event) {
+      if (typeof event.sequence_number !== "number") return event
+      const sequenceNumber = event.sequence_number + shift
+      next = sequenceNumber + 1
+      return { ...event, sequence_number: sequenceNumber }
+    },
+    take() { shift += 1; return next++ },
+  }
+}
+const KEEP_ALIVE = Symbol("keep-alive")
 export async function authorizeResponsesSession(request: Request): Promise<ResponsesSessionAuthorization> {
   const url = new URL(request.url)
   if (["key", "api_key", "apiKey", "access_token", "token", "authorization"].some(name => url.searchParams.has(name))) {
@@ -62,6 +89,7 @@ interface Job {
   readonly controller: AbortController
   readonly done: Promise<void>
   readonly resolve: () => void
+  readonly sequence: DownstreamSequence
   turn?: ResponsesTurn
   cleanupComplete: boolean
 }
@@ -83,9 +111,14 @@ export function createResponsesSession(options: {
   let state: ResponsesSessionState = "idle"
   let active: Job | undefined
   let settling: Job | undefined
-  // The latest response delivered with a completed or incomplete terminal: a
-  // late interrupt for it is acknowledged without touching its successor.
-  let lastFinishedId: string | undefined
+  // Responses that reached a terminal on this connection: a late interrupt for
+  // one is moot and ignored without touching any successor.
+  const finishedIds = new Set<string>()
+  const finished = (id: unknown): void => {
+    if (typeof id !== "string") return
+    finishedIds.add(id)
+    if (finishedIds.size > RESPONSES_WS_MAX_FINISHED_IDS) finishedIds.delete(finishedIds.values().next().value!)
+  }
   let closing: Promise<{ cleanupComplete: boolean }> | undefined
   let lifetimeBytes = 0
   let controlBytes = 0
@@ -176,6 +209,7 @@ export function createResponsesSession(options: {
   }
 
   async function run(job: Job, previous: Job | undefined, message: ResponsesSessionCreate, text: string): Promise<void> {
+    const tag = <T extends Record<string, unknown>>(event: T): T => message.eventId !== undefined ? { ...event, event_id: message.eventId } : event
     try {
       if (previous) {
         const finished = await timeout(previous.done.then(() => previous.cleanupComplete), RESPONSES_WS_CLEANUP_TIMEOUT_MS)
@@ -187,8 +221,8 @@ export function createResponsesSession(options: {
       await withFreshConfigurationSnapshot(async () => {
         job.controller.signal.throwIfAborted()
         const auth = await resolveCredential(credential, { requireEnabledOwner: true })
-        if (!auth || (!auth.userId && !auth.apiKeyId)) throw invalidAuth()
-        if (auth.userId !== identity.userId || auth.apiKeyId !== identity.apiKeyId || auth.authKind !== identity.authKind) throw invalidAuth()
+        if (!auth || (!auth.userId && !auth.apiKeyId)) throw turnAuthFailure(message.eventId)
+        if (auth.userId !== identity.userId || auth.apiKeyId !== identity.apiKeyId || auth.authKind !== identity.authKind) throw turnAuthFailure(message.eventId)
         job.controller.signal.throwIfAborted()
         const apiKey = auth.apiKeyId ? await getDataPlaneConfiguration().apiKeys.getById(auth.apiKeyId) : null
         const dump = apiKey ? openTransportDump({ method: "WS", path, headers }, apiKey, { bytes: new TextEncoder().encode(text), streamError: null }, background) : null
@@ -205,7 +239,7 @@ export function createResponsesSession(options: {
             const json = JSON.stringify(payload)
             sourceJson = utf8Bytes(json) <= RESPONSES_WS_MAX_LOCAL_STATE_BYTES ? json : undefined
             if (message.warmup && (!sourceJson || !local.candidate(`resp_${"0".repeat(32)}`, payload, [], compact))) {
-              throw new ResponsesSessionError(413, "local_state_limit", "Warmup exceeds the connection-local state limit.")
+              throw new ResponsesSessionError(413, "local_state_limit", "Warmup exceeds the connection-local state limit.", undefined, message.eventId)
             }
           },
         })
@@ -216,18 +250,8 @@ export function createResponsesSession(options: {
         let delivered = false
         let candidate: string | undefined
         let completedId: string | undefined
-        let created: Record<string, unknown> | undefined
-        for await (const original of turn.events) {
-          job.controller.signal.throwIfAborted()
-          let event: Record<string, unknown> = original as unknown as Record<string, unknown>
-          if (event.type === "response.created" && event.response && typeof event.response === "object") created = event.response as Record<string, unknown>
-          if (event.type === "error") {
-            const error = event.error && typeof event.error === "object" ? event.error as Record<string, unknown>
-              : { type: "api_error", code: "response_failed", message: typeof event.message === "string" ? event.message : "Response failed." }
-            event = ready.status < 400 && created
-              ? { type: "response.failed", response: { ...created, status: "failed", output: [], error } }
-              : { type: "error", status: ready.status >= 400 ? ready.status : 502, error }
-          }
+        let streamed = false
+        const sendTurnFrame = async (event: Record<string, unknown>): Promise<void> => {
           const serialized = JSON.stringify(event)
           const bytes = utf8Bytes(serialized)
           if (turnBytes + bytes > RESPONSES_WS_MAX_TURN_EVENT_BYTES) throw sizeFailure()
@@ -235,23 +259,70 @@ export function createResponsesSession(options: {
           nativeSend(serialized, bytes)
           turn.recordSentPayloadBytes(bytes)
           turnBytes += bytes
-          job.controller.signal.throwIfAborted()
-          if (event.type === "response.completed") {
-            const response = event.response as { id?: unknown; output?: unknown }
-            if (typeof response.id === "string" && Array.isArray(response.output)) {
-              completedId = response.id
-              lastFinishedId = response.id
-              candidate = sourceJson ? local.candidate(response.id, JSON.parse(sourceJson) as Record<string, unknown>, response.output, compactTriggered) : undefined
+        }
+        // Long reasoning streams nothing for minutes. A server text frame keeps
+        // both Codex's idle timer and the Cloudflare path alive; it waits for the
+        // turn's first event and is skipped rather than queued under pressure.
+        const keepAlive = (): void => {
+          if (!streamed || state === "closing" || state === "closed") return
+          if (transport.pressure.kind === "observable" && (backpressured || bufferedBytes() + 256 > RESPONSES_WS_SEND_HIGH_WATER_BYTES)) return
+          const serialized = JSON.stringify(tag({ type: RESPONSES_WS_KEEP_ALIVE_EVENT, sequence_number: job.sequence.take() }))
+          const bytes = utf8Bytes(serialized)
+          nativeSend(serialized, bytes)
+          turn.recordSentPayloadBytes(bytes)
+          turnBytes += bytes
+        }
+        const nextOrKeepAlive = (pending: Promise<IteratorResult<unknown>>): Promise<IteratorResult<unknown> | typeof KEEP_ALIVE> =>
+          new Promise((resolve, reject) => {
+            const cancel = clock.schedule(() => resolve(KEEP_ALIVE), RESPONSES_WS_KEEP_ALIVE_MS)
+            pending.then(value => { cancel(); resolve(value) }, error => { cancel(); reject(error) })
+          })
+        const iterator = turn.events
+        let exhausted = false
+        let pending: Promise<IteratorResult<unknown>> = iterator.next()
+        void pending.catch(() => {})
+        try {
+          while (true) {
+            const step = await nextOrKeepAlive(pending)
+            job.controller.signal.throwIfAborted()
+            if (step === KEEP_ALIVE) { keepAlive(); continue }
+            if (step.done) { exhausted = true; break }
+            const original = step.value as Record<string, unknown>
+            let event: Record<string, unknown> = original
+            if (event.type === "error") {
+              const error = event.error && typeof event.error === "object" ? event.error as Record<string, unknown>
+                : { type: "api_error", code: "response_failed", message: typeof event.message === "string" ? event.message : "Response failed." }
+              // A rejected request answers with the spec's error envelope and its
+              // retry hint; the turn's own failure is a 500; an upstream `error`
+              // event mid-stream is forwarded as the upstream sent it.
+              if (ready.status >= 400) event = responsesWebSocketErrorEnvelope(ready.status, error, ready.headers?.get("retry-after"))
+              else if (isResponsesTurnFailure(original)) {
+                event = responsesWebSocketErrorEnvelope(500, { type: "internal_error", code: "internal_error", message: typeof original.message === "string" ? original.message : "Response stream failed." })
+              }
             }
-            delivered = true
-            // Native acceptance precedes publication; the next admitted job
-            // waits this exact completion before resolving local state.
-            settling = job
-            if (active === job) { active = undefined; if (state === "running") state = "idle" }
-          } else if (event.type === "response.incomplete") {
-            const response = event.response as { id?: unknown }
-            if (typeof response.id === "string") lastFinishedId = response.id
+            event = tag(job.sequence.renumber(event))
+            await sendTurnFrame(event)
+            streamed = true
+            job.controller.signal.throwIfAborted()
+            const response = event.response && typeof event.response === "object" ? event.response as { id?: unknown; output?: unknown; incomplete_details?: { reason?: unknown } | null } : undefined
+            const interrupted = event.type === "response.incomplete" && response?.incomplete_details?.reason === "interrupted"
+            if (event.type === "response.completed" || interrupted) {
+              if (response && typeof response.id === "string" && Array.isArray(response.output)) {
+                completedId = response.id
+                finished(response.id)
+                candidate = sourceJson ? local.candidate(response.id, JSON.parse(sourceJson) as Record<string, unknown>, response.output, compactTriggered) : undefined
+              }
+              delivered = true
+              // Native acceptance precedes publication; the next admitted job
+              // waits this exact completion before resolving local state.
+              settling = job
+              if (active === job) { active = undefined; if (state === "running") state = "idle" }
+            } else if (event.type === "response.incomplete" || event.type === "response.failed") finished(response?.id)
+            pending = iterator.next()
+            void pending.catch(() => {})
           }
+        } finally {
+          if (!exhausted) { turn.abortController.abort(); void iterator.return(undefined).catch(() => {}) }
         }
         const completion = await turn.completion
         job.cleanupComplete = completion.cleanupComplete
@@ -264,11 +335,17 @@ export function createResponsesSession(options: {
       local.clear()
       job.turn?.abortController.abort(error)
       if (!job.controller.signal.aborted) {
-        const problem = error instanceof ResponsesSessionError ? error
-          : error instanceof ConfigurationUnavailableError ? new ResponsesSessionError(503, "configuration_unavailable", "Gateway configuration temporarily unavailable.")
-          : new ResponsesSessionError(502, "response_failed", "Response processing failed.", 1011)
-        if (!job.turn) control(responsesSessionErrorEvent(problem))
-        if (problem.closeCode || job.turn) void close(problem)
+        if (error instanceof ResponsesSessionError && error.closeCode) {
+          // A transport-level failure: the socket cannot carry more frames.
+          if (!job.turn) control(tag(responsesSessionErrorEvent(error)))
+          void close(error)
+        } else {
+          // A failed turn answers with an error envelope and the socket stays
+          // open for the next turn, as in the reference gateway.
+          control(tag(error instanceof ResponsesSessionError ? responsesSessionErrorEvent(error)
+            : error instanceof ConfigurationUnavailableError ? responsesSessionErrorEvent(new ResponsesSessionError(503, "configuration_unavailable", "Gateway configuration temporarily unavailable."))
+            : responsesWebSocketErrorEnvelope(500, { type: "internal_error", code: "internal_error", message: error instanceof Error ? error.message : "Response processing failed." })))
+        }
       }
     } finally {
       if (job.turn) {
@@ -294,17 +371,22 @@ export function createResponsesSession(options: {
         return
       }
       if (message.type === "response.interrupt") {
-        // A completion can cross the interrupt in flight. Acknowledge the
-        // latest delivered response without touching a subsequent inference.
-        const accepted = active?.turn?.interrupt(message.responseId) === true || message.responseId === lastFinishedId
-        control({ type: accepted ? "response.interrupt.accepted" : "response.interrupt.failed", response_id: message.responseId,
-          ...(!accepted ? { error: { code: "response_not_in_progress", message: "No matching response is in progress." } } : {}),
-        })
+        const eventId = message.eventId !== undefined ? { event_id: message.eventId } : {}
+        const job = active
+        const result = job?.turn?.interrupt(message.responseId) ?? "not_found"
+        // The acknowledgement takes the next slot in the interrupted turn's
+        // sequence; the turn then ends with `response.incomplete`.
+        if (result === "accepted" && job) control({ type: "response.interrupt.accepted", response_id: message.responseId, sequence_number: job.sequence.take(), ...eventId })
+        // A completion can cross the interrupt in flight: an interrupt for a
+        // response that already ended, or one already interrupted, is moot.
+        else if (result === "not_found" && !finishedIds.has(message.responseId)) {
+          control({ ...responsesSessionErrorEvent(new ResponsesSessionError(400, "response_not_found", "The response to interrupt is not active on this connection.")), ...eventId })
+        }
         return
       }
-      if (active) { control(responsesSessionErrorEvent(new ResponsesSessionError(409, "response_in_progress", "A response is already in progress."))); return }
+      if (active) { control(responsesSessionErrorEvent(new ResponsesSessionError(409, "response_in_progress", "A response is already in progress.", undefined, message.eventId))); return }
       const completion = Promise.withResolvers<void>()
-      const job: Job = { controller: new AbortController(), done: completion.promise, resolve: () => completion.resolve(), cleanupComplete: true }
+      const job: Job = { controller: new AbortController(), done: completion.promise, resolve: () => completion.resolve(), sequence: downstreamSequence(), cleanupComplete: true }
       const previous = settling
       active = job
       state = "running"

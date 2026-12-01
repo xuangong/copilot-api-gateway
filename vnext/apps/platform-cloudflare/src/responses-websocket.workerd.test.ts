@@ -37,7 +37,7 @@ async function until(predicate: () => boolean | Promise<boolean>, label: string,
   }
 }
 
-async function handshake(port: number, path: string, credential?: string): Promise<number> {
+async function handshake(port: number, path: string, credential?: string, onHead?: (head: string) => void): Promise<number> {
   const socket = connect(port, "127.0.0.1")
   try {
     const status = new Promise<number>((resolve, reject) => {
@@ -48,6 +48,7 @@ async function handshake(port: number, path: string, credential?: string): Promi
         head += chunk.toString()
         if (!head.includes("\r\n\r\n")) return
         const match = /^HTTP\/1\.1 (\d{3}) /.exec(head)
+        onHead?.(head.slice(0, head.indexOf("\r\n\r\n")))
         if (match?.[1]) resolve(Number(match[1]))
         else reject(new Error("Invalid WebSocket handshake response"))
       })
@@ -255,6 +256,10 @@ workerdTest("production Worker upgrades only four exact authenticated routes bef
     socket.close(1000, "route check")
     expect((await closed).wasClean).toBe(true)
   }
+  let head = ""
+  expect(await handshake(fixture.port, "/v1/responses", KEY, value => { head = value })).toBe(101)
+  // Turn usage counts reasoning in output tokens, as on the HTTP route.
+  expect(head.toLowerCase()).toContain("x-reasoning-included: true")
   expect(await handshake(fixture.port, "/v1/responses")).toBe(401)
   expect(await handshake(fixture.port, "/v1/responses", "invalid")).toBe(401)
   expect(await handshake(fixture.port, `/v1/responses?key=${KEY}`, KEY)).toBe(400)
@@ -271,8 +276,8 @@ workerdTest("native workerd socket keeps warmup private and reauthorizes every t
     const messages = collectMessages(socket)
     socket.send(create({ generate: false, instructions: "remember" }))
     await until(() => messages.some(event => event.type === "response.completed"), "workerd warmup")
-    expect(messages.map(event => event.type)).toEqual(["response.created", "response.completed"])
-    const id = responseId(messages[1])
+    expect(messages.map(event => event.type)).toEqual(["response.created", "response.in_progress", "response.completed"])
+    const id = responseId(messages[2])
     expect(responseId(messages[0])).toBe(id)
     expect(fixture.upstreamBodies).toHaveLength(0)
 
@@ -286,8 +291,11 @@ workerdTest("native workerd socket keeps warmup private and reauthorizes every t
     await fixture.db.prepare("UPDATE users SET disabled = 1 WHERE id = 'c12-f4-owner'").run()
     socket.send(create({ input: "after revocation" }))
     await until(() => messages.some(event => event.type === "error"), "revocation error")
-    expect(messages.at(-1)).toMatchObject({ type: "error", status: 401 })
+    expect(messages.at(-1)).toEqual({ type: "error", status: 401, error: { type: "authentication_error", code: "invalid_api_key", message: "Invalid API key." } })
     expect(fixture.upstreamBodies).toHaveLength(1)
+    // The rejected turn is answered and the socket stays open, as in the reference gateway.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(socket.readyState).toBe(WebSocket.OPEN)
   } finally {
     terminateSocket(socket)
   }
@@ -362,9 +370,9 @@ workerdTest("Codex interrupt acknowledges and cancels generation while keeping t
     await until(() => messages.some(event => event.type === "response.created"), "interruptible response")
     const id = responseId(messages.find(event => event.type === "response.created"))
     socket.send(JSON.stringify({ type: "response.interrupt", response_id: id, mode: "discard_partial_items" }))
-    await until(() => messages.some(event => event.type === "response.completed"), "interrupt completion")
-    expect(messages.find(event => event.type === "response.interrupt.accepted")).toMatchObject({ response_id: id })
-    expect(responseId(messages.find(event => event.type === "response.completed"))).toBe(id)
+    await until(() => messages.some(event => event.type === "response.incomplete"), "interrupt completion")
+    expect(messages.find(event => event.type === "response.interrupt.accepted")).toMatchObject({ response_id: id, sequence_number: expect.any(Number) })
+    expect(messages.find(event => event.type === "response.incomplete")).toMatchObject({ response: { id, status: "incomplete", incomplete_details: { reason: "interrupted" } } })
     await until(async () => (await upstream.state()).closes.length > 0, "interrupted upstream cleanup")
     expect((await upstream.state()).closes).toContainEqual({ id, finished: false })
     socket.send(create({ previous_response_id: id, input: "continue" }))
@@ -374,7 +382,7 @@ workerdTest("Codex interrupt acknowledges and cancels generation while keeping t
     expect(JSON.stringify(requests[1])).toContain("interrupt me")
     expect(JSON.stringify(requests[1])).toContain("continue")
     await fetch(`${upstream.base}/__fixture/release`, { method: "POST" })
-    await until(() => messages.filter(event => event.type === "response.completed").length === 2, "continued response completion")
+    await until(() => messages.filter(event => event.type === "response.completed").length === 1, "continued response completion")
     expect(messages.filter(event => event.type === "error" || event.type === "response.failed")).toEqual([])
     expect(socket.readyState).toBe(WebSocket.OPEN)
   } finally {

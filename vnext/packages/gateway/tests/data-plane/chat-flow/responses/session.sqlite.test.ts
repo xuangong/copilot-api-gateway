@@ -11,6 +11,7 @@ import { initResponsesStore } from "../../../../src/data-plane/runtime/responses
 import { setupTestPlatform } from "../../../_setup-platform.ts"
 import type { ApiKeyId, UserId, UpstreamId } from "../../../../src/repo/branded-ids.ts"
 import { authorizeResponsesSession, createResponsesSession, type ResponsesSessionTransport, type ResponsesSessionClock } from "../../../../src/data-plane/chat-flow/responses/session.ts"
+import { RESPONSES_WS_KEEP_ALIVE_MS } from "../../../../src/data-plane/chat-flow/responses/session-limits.ts"
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const close of cleanup.splice(0)) await close() })
@@ -37,10 +38,13 @@ async function fixture(endpoint: "responses" | "chat_completions" = "responses")
   let aborted = false
   let streamNext = false
   let extraEvents: unknown[] = []
+  let lateEvents: unknown[] = []
+  let reject: { status: number; headers?: Record<string, string>; body: unknown } | undefined
   const release = Promise.withResolvers<void>()
   const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const body = await request.json() as Record<string, unknown>
     calls.push(body)
+    if (reject) return Response.json(reject.body, { status: reject.status, headers: reject.headers })
     if (hold) {
       request.signal.addEventListener("abort", () => { aborted = true })
       await release.promise
@@ -60,6 +64,7 @@ async function fixture(endpoint: "responses" | "chat_completions" = "responses")
           for (const event of extraEvents) send(event)
           void release.promise.then(() => {
             if (cancelled) return
+            for (const event of lateEvents) send(event)
             send({ type: "response.completed", response })
             controller.close()
           })
@@ -90,7 +95,7 @@ async function fixture(endpoint: "responses" | "chat_completions" = "responses")
     return { session, events, closes }
   }
   cleanup.push(async () => { release.resolve(); await Promise.all(sessions.map(s => s.close())); await Promise.allSettled([...pending]); await upstream.stop(true); external.close(); db.close(); rmSync(dir, { recursive: true, force: true }) })
-  return { repo, external, store, connect, calls, pending, stream: () => { streamNext = true }, extraEvents: (events: unknown[]) => { extraEvents = events }, hold: () => { hold = true }, fail: (value = true) => { fail = value }, incomplete: (value = true) => { incomplete = value }, release: () => release.resolve(), aborted: () => aborted }
+  return { repo, external, store, connect, calls, pending, stream: () => { streamNext = true }, extraEvents: (events: unknown[]) => { extraEvents = events }, lateEvents: (events: unknown[]) => { lateEvents = events }, reject: (value: typeof reject) => { reject = value }, hold: () => { hold = true }, fail: (value = true) => { fail = value }, incomplete: (value = true) => { incomplete = value }, release: () => release.resolve(), aborted: () => aborted }
 }
 
 const interrupt = (responseId: string, extra: Record<string, unknown> = {}) => JSON.stringify({ type: "response.interrupt", response_id: responseId, mode: "discard_partial_items", ...extra })
@@ -117,24 +122,34 @@ for (const durable of [false, true]) {
     await until(() => events.some(e => e.type === "response.function_call_arguments.delta"))
     const id = (events.find(e => e.type === "response.created")?.response as { id: string }).id
     session.receiveText(interrupt("unrelated"))
-    expect(events.at(-1)).toMatchObject({ type: "response.interrupt.failed", response_id: "unrelated" })
+    expect(events.at(-1)).toMatchObject({ type: "error", status: 400, error: { code: "response_not_found" } })
     expect(f.aborted()).toBe(false)
-    session.receiveText(interrupt(id))
-    expect(events.at(-1)).toMatchObject({ type: "response.interrupt.accepted", response_id: id })
-    session.receiveText(interrupt(id))
-    expect(events.at(-1)?.type).toBe("response.interrupt.accepted")
-    await until(() => events.some(e => e.type === "response.completed"))
-    const terminal = events.find(e => e.type === "response.completed")
-    expect(terminal).toMatchObject({ response: { id, status: "completed" } })
+    session.receiveText(interrupt(id, { event_id: "evt_interrupt" }))
+    const accepted = events.at(-1)
+    expect(accepted).toMatchObject({ type: "response.interrupt.accepted", response_id: id, event_id: "evt_interrupt", sequence_number: expect.any(Number) })
+    const count = events.length
+    session.receiveText(interrupt(id)) // a repeated interrupt is moot
+    expect(events).toHaveLength(count)
+    await until(() => events.some(e => e.type === "response.incomplete"))
+    const terminal = events.find(e => e.type === "response.incomplete")
+    expect(terminal).toMatchObject({ response: { id, status: "incomplete", incomplete_details: { reason: "interrupted" } } })
+    expect(events.at(-1)).toBe(terminal)
+    // The open item ends before the terminal; sequence numbers stay increasing.
+    const opened = events.find(e => e.type === "response.output_item.added" && (e.item as { id?: unknown }).id === "partial")
+    expect(events.at(-2)).toMatchObject({ type: "response.output_item.interrupted", response_id: id, item_id: "partial", output_index: opened?.output_index })
+    const sequence = events.map(e => e.sequence_number).filter((n): n is number => typeof n === "number")
+    expect(sequence).toEqual([...sequence].sort((a, b) => a - b))
+    expect(new Set(sequence).size).toBe(sequence.length)
     expect(JSON.stringify(terminal)).toContain("kept")
     expect(JSON.stringify(terminal)).not.toContain("unfinished")
-    expect(JSON.stringify(terminal)).not.toContain("incomplete\"")
-    expect(events.filter(e => e.type === "response.completed")).toHaveLength(1)
+    expect(JSON.stringify(terminal)).not.toContain("\"id\":\"incomplete\"")
+    expect(events.filter(e => e.type === "response.completed")).toHaveLength(0)
+    const settled = events.length
     session.receiveText(interrupt(id)) // completion and interruption can cross in flight
-    expect(events.at(-1)?.type).toBe("response.interrupt.accepted")
+    expect(events).toHaveLength(settled)
     f.extraEvents([])
     session.receiveText(create({ previous_response_id: id, input: "next", store: durable }))
-    await until(() => events.filter(e => e.type === "response.completed").length === 2 && f.pending.size === 0)
+    await until(() => events.filter(e => e.type === "response.completed").length === 1 && f.pending.size === 0)
     await until(f.aborted)
     expect(closes).toEqual([])
     expect(f.calls).toHaveLength(2)
@@ -150,7 +165,7 @@ for (const durable of [false, true]) {
     } else expect(saved).toBeNull()
     const other = await f.connect()
     other.session.receiveText(interrupt(id))
-    expect(other.events.at(-1)?.type).toBe("response.interrupt.failed")
+    expect(other.events.at(-1)).toMatchObject({ type: "error", status: 400, error: { code: "response_not_found" } })
   })
 }
 
@@ -158,24 +173,25 @@ test("invalid interruption cannot cancel an active response or start inference",
   const f = await fixture()
   const { session, events } = await f.connect()
   session.receiveText(interrupt("unknown"))
-  expect(events.at(-1)?.type).toBe("response.interrupt.failed")
+  expect(events.at(-1)).toMatchObject({ type: "error", status: 400, error: { code: "response_not_found" } })
   expect(f.calls).toHaveLength(0)
   f.hold()
   session.receiveText(create())
   await until(() => f.calls.length === 1)
-  for (const extra of [{ response_id: null }, { response_id: " " }, { mode: "preserve" }, { mode: undefined }, { stream_id: "other" }]) {
+  for (const extra of [{ response_id: null }, { response_id: "" }, { mode: "preserve" }, { mode: undefined }]) {
     session.receiveText(interrupt("resp_1", extra))
-    expect(events.at(-1)).toMatchObject({ type: "error", status: 400 })
+    expect(events.at(-1)).toMatchObject({ type: "error", status: 400, error: { code: "invalid_request_error" } })
   }
+  // Not yet created: nothing on this connection answers to that id.
   session.receiveText(interrupt("resp_1"))
-  expect(events.at(-1)?.type).toBe("response.interrupt.failed")
+  expect(events.at(-1)).toMatchObject({ type: "error", status: 400, error: { code: "response_not_found" } })
   expect(f.aborted()).toBe(false)
   f.release()
   await until(() => events.some(e => e.type === "response.completed"))
   expect(f.calls).toHaveLength(1)
 })
 
-test("a late interrupt for a delivered incomplete response is acknowledged like one for a completion", async () => {
+test("a late interrupt for a delivered incomplete response is moot like one for a completion", async () => {
   const f = await fixture()
   f.incomplete()
   const { session, events } = await f.connect()
@@ -183,8 +199,9 @@ test("a late interrupt for a delivered incomplete response is acknowledged like 
   await until(() => events.some(e => e.type === "response.incomplete"))
   await until(() => session.state === "idle")
   const id = (events.find(e => e.type === "response.created")?.response as { id: string }).id
+  const count = events.length
   session.receiveText(interrupt(id))
-  expect(events.at(-1)).toMatchObject({ type: "response.interrupt.accepted", response_id: id })
+  expect(events).toHaveLength(count)
 })
 
 test("a late interrupt for the completed response cannot cancel its successor", async () => {
@@ -196,12 +213,14 @@ test("a late interrupt for the completed response cannot cancel its successor", 
   session.receiveText(create())
   await until(() => events.filter(e => e.type === "response.created").length === 2)
   const ids = events.filter(e => e.type === "response.created").map(e => (e.response as { id: string }).id)
+  const count = events.length
   session.receiveText(interrupt(ids[0] ?? "missing"))
-  expect(events.at(-1)?.type).toBe("response.interrupt.accepted")
+  expect(events).toHaveLength(count)
   expect(session.state).toBe("running")
   expect(f.aborted()).toBe(false)
   session.receiveText(interrupt(ids[1] ?? "missing"))
-  await until(() => events.filter(e => e.type === "response.completed").length === 2)
+  expect(events.at(-1)).toMatchObject({ type: "response.interrupt.accepted", response_id: ids[1] })
+  await until(() => events.some(e => e.type === "response.incomplete"))
   await until(f.aborted)
   expect(closes).toEqual([])
   expect(f.calls).toHaveLength(2)
@@ -214,9 +233,10 @@ for (const endpoint of ["responses", "chat_completions"] as const) {
     const tools = [{ type: "function", name: "lookup", parameters: { type: "object", properties: {} } }]
     session.receiveText(create({ generate: false, instructions: "remember", tools, reasoning: { effort: "low" } }))
     await until(() => events.some(e => e.type === "response.completed"))
-    expect(events.map(e => e.type)).toEqual(["response.created", "response.completed"])
+    expect(events.map(e => e.type)).toEqual(["response.created", "response.in_progress", "response.completed"])
+    expect(events[2]).toMatchObject({ response: { status: "completed", output: [], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } })
     expect(f.calls).toHaveLength(0)
-    const id = (events[1]?.response as { id: string }).id
+    const id = (events[2]?.response as { id: string }).id
     expect((events[0]?.response as { id: string }).id).toBe(id)
     session.receiveText(create({ previous_response_id: id, input: [] }))
     await until(() => events.filter(e => e.type === "response.completed").length === 2)
@@ -239,8 +259,8 @@ for (const endpoint of ["responses", "chat_completions"] as const) {
 test("warmup rejects store:true and unsupported protocol fields without inference", async () => {
   const f = await fixture()
   const { session, events } = await f.connect()
-  for (const extension of [{ generate: false, store: true }, { stream_id: "s" }, { fork: true }, { background: true }, { stream: false }, { event_id: "e" }]) session.receiveText(create(extension))
-  await until(() => events.length === 6)
+  for (const extension of [{ generate: false, store: true }, { stream_id: "s" }, { fork: true }, { background: true }, { stream: false }]) session.receiveText(create(extension))
+  await until(() => events.length === 5)
   expect(events.every(e => e.type === "error" && e.status === 400)).toBe(true)
   expect(f.calls).toHaveLength(0)
 })
@@ -248,13 +268,16 @@ test("warmup rejects store:true and unsupported protocol fields without inferenc
 test("external owner disable and key deletion revoke existing socket before next inference", async () => {
   for (const sql of ["UPDATE users SET disabled = 1 WHERE id = 'owner'", "DELETE FROM api_keys WHERE id = 'key'"]) {
     const f = await fixture()
-    const { session, events } = await f.connect()
+    const { session, events, closes } = await f.connect()
     session.receiveText(create({ generate: false }))
     await until(() => events.some(e => e.type === "response.completed"))
     f.external.exec(sql)
     session.receiveText(create())
     await until(() => events.some(e => e.type === "error"))
-    expect(events.at(-1)).toMatchObject({ status: 401 })
+    // The rejected turn is answered; the socket stays open, as in the reference gateway.
+    expect(events.at(-1)).toEqual({ type: "error", status: 401, error: { type: "authentication_error", code: "invalid_api_key", message: "Invalid API key." } })
+    expect(closes).toEqual([])
+    expect(session.state).not.toBe("closed")
     expect(f.calls).toHaveLength(0)
   }
 })
@@ -584,12 +607,15 @@ test("real SQLite durable save failure emits failure and cannot publish connecti
   f.external.exec("CREATE TRIGGER fail_response_save BEFORE INSERT ON responses_snapshots BEGIN SELECT RAISE(FAIL, 'private save details'); END")
   const c = await f.connect()
   c.session.receiveText(create({ store: true }))
-  await until(() => c.events.some(e => e.type === "response.failed") && c.session.state === "idle")
+  // The turn's own failure answers with a 500 envelope; the socket stays open.
+  await until(() => c.events.some(e => e.type === "error" && e.status === 500) && c.session.state === "idle")
+  expect(c.events.at(-1)).toMatchObject({ type: "error", status: 500, error: { type: "internal_error", code: "internal_error" } })
   expect(c.events.some(e => e.type === "response.completed")).toBe(false)
+  expect(c.closes).toEqual([])
   expect(JSON.stringify(c.events)).not.toContain("private save details")
   expect(await f.store.load("resp_1", keyId)).toBeNull()
   c.session.receiveText(create({ previous_response_id: "resp_1", input: [] }))
-  await until(() => c.events.some(e => e.type === "error"))
+  await until(() => c.events.filter(e => e.type === "error").length === 2)
   expect(c.events.at(-1)).toMatchObject({ error: { code: "previous_response_not_found" } })
 })
 
@@ -639,7 +665,7 @@ for (const delta of [-1, 0, 1]) {
   test(`cumulative control replies enforce 64 KiB boundary ${delta >= 0 ? "+" : ""}${delta}`, async () => {
     const f = await fixture()
     const sample = await f.connect()
-    const short = create({ event_id: "unsupported" })
+    const short = create({ response: "unsupported" })
     const long = create({ stream_id: "unsupported" })
     sample.session.receiveText(short)
     sample.session.receiveText(long)
@@ -712,4 +738,85 @@ test("an existing WebSocket reauthenticates upstream scope before every inferenc
   session.receiveText(create())
   await until(() => events.filter(event => event.type === "response.completed").length === 2)
   expect(f.calls).toHaveLength(2)
+})
+
+/** Real time, except the keep-alive timer, which fires only on demand. */
+function keepAliveClock() {
+  const pending = new Set<() => void>()
+  const clock: ResponsesSessionClock = {
+    now: () => Date.now(),
+    schedule(callback, milliseconds) {
+      if (milliseconds !== RESPONSES_WS_KEEP_ALIVE_MS) { const timer = setTimeout(callback, milliseconds); return () => clearTimeout(timer) }
+      pending.add(callback)
+      return () => { pending.delete(callback) }
+    },
+  }
+  return { clock, fire() { for (const callback of [...pending]) { pending.delete(callback); callback() } }, armed: () => pending.size }
+}
+
+test("keep-alive waits for the first event and takes a slot in the stream sequence", async () => {
+  // Before the first event: a held upstream streams nothing, so nothing is sent.
+  {
+    const f = await fixture()
+    const time = keepAliveClock()
+    f.hold()
+    const { session, events } = await f.connect({}, undefined, time.clock)
+    session.receiveText(create())
+    await until(() => f.calls.length === 1)
+    await Bun.sleep(20)
+    time.fire()
+    await Bun.sleep(20)
+    expect(events).toHaveLength(0)
+  }
+  // After it: the keep-alive takes the next slot and later events shift past it.
+  const f = await fixture()
+  const time = keepAliveClock()
+  f.stream()
+  f.extraEvents([{ type: "response.output_item.done", sequence_number: 1, output_index: 0, item: { type: "message", id: "m", status: "completed", role: "assistant", content: [{ type: "output_text", text: "first" }] } }])
+  f.lateEvents([{ type: "response.output_text.done", sequence_number: 2, output_index: 0, content_index: 0, item_id: "m", text: "late" }])
+  const { session, events, closes } = await f.connect({}, undefined, time.clock)
+  session.receiveText(create({ event_id: "evt_turn" }))
+  await until(() => events.some(e => e.type === "response.output_item.done") && time.armed() > 0)
+  const before = events.filter(e => typeof e.sequence_number === "number").at(-1)?.sequence_number as number
+  time.fire()
+  await until(() => events.some(e => e.type === "floway:keep_alive"))
+  expect(events.at(-1)).toEqual({ type: "floway:keep_alive", sequence_number: before + 1, event_id: "evt_turn" })
+  const late = (n: number) => events.find(e => e.type === "response.output_text.done")?.sequence_number === n
+  f.release()
+  await until(() => events.some(e => e.type === "response.completed"))
+  expect(late(before + 2)).toBe(true)
+  expect(events.every(e => e.event_id === "evt_turn")).toBe(true)
+  expect(closes).toEqual([])
+})
+
+test("an upstream rejection keeps its Retry-After in the WebSocket error envelope", async () => {
+  for (const [status, retryAfter] of [[400, undefined], [429, "104"], [503, "Wed, 21 Oct 2026 07:28:00 GMT"]] as const) {
+    const f = await fixture()
+    f.reject({ status, headers: retryAfter ? { "retry-after": retryAfter, "set-cookie": "private=1" } : {}, body: { error: { type: "rate_limit_error", code: "rate_limited", message: "slow down" } } })
+    const { session, events, closes } = await f.connect()
+    session.receiveText(create({ event_id: "evt_reject" }))
+    await until(() => events.some(e => e.type === "error"))
+    const frame = events.at(-1)!
+    expect(frame).toMatchObject({ type: "error", status, event_id: "evt_reject" })
+    if (retryAfter) expect(frame.headers).toEqual({ "retry-after": retryAfter })
+    else expect(frame).not.toHaveProperty("headers")
+    expect(closes).toEqual([])
+  }
+})
+
+test("a standalone upstream error event is forwarded as sent and the next turn is accepted", async () => {
+  const f = await fixture()
+  const upstreamError = { type: "error", sequence_number: 1, code: "server_error", message: "upstream broke", param: null }
+  f.extraEvents([upstreamError])
+  const { session, events, closes } = await f.connect()
+  session.receiveText(create())
+  await until(() => events.some(e => e.type === "error") && session.state === "idle")
+  const { sequence_number: _sequence, ...content } = upstreamError
+  expect(events.find(e => e.type === "error")).toMatchObject(content)
+  expect(events.find(e => e.type === "error")).not.toHaveProperty("status")
+  expect(events.some(e => e.type === "response.failed")).toBe(false)
+  f.extraEvents([])
+  session.receiveText(create())
+  await until(() => events.some(e => e.type === "response.completed"))
+  expect(closes).toEqual([])
 })

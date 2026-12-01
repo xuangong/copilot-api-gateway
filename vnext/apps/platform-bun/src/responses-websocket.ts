@@ -47,7 +47,8 @@ export function createResponsesWebSocketHandlers({ app }: { readonly app: Respon
           request: { url: request.url, headers: new Headers(request.headers) },
           nativeClosed: false,
         }
-        if (!server.upgrade(request, { data })) {
+        // Turn usage counts reasoning in output tokens, as on the HTTP route.
+        if (!server.upgrade(request, { data, headers: { "x-reasoning-included": "true" } })) {
           return Response.json({ error: { type: "invalid_request_error", message: "WebSocket upgrade failed." } }, { status: 400 })
         }
         return undefined

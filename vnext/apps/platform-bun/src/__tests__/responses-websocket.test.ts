@@ -22,7 +22,7 @@ async function until(predicate: () => boolean): Promise<void> {
   }
 }
 
-async function handshake(port: number, path: string, credential?: string): Promise<number> {
+async function handshake(port: number, path: string, credential?: string, onHead?: (head: string) => void): Promise<number> {
   const socket = connectTcp(port, "127.0.0.1")
   try {
     const status = new Promise<number>((resolve, reject) => {
@@ -33,6 +33,7 @@ async function handshake(port: number, path: string, credential?: string): Promi
         bytes += chunk.toString()
         if (!bytes.includes("\r\n\r\n")) return
         const match = /^HTTP\/1\.1 (\d{3}) /.exec(bytes)
+        onHead?.(bytes.slice(0, bytes.indexOf("\r\n\r\n")))
         if (!match?.[1]) reject(new Error("Invalid upgrade response"))
         else resolve(Number(match[1]))
       })
@@ -102,7 +103,10 @@ test("native Bun socket warmup is local, then same-socket continuation uses the 
     expect((await capability.json() as { codex: { responsesWebSocket: { available: boolean; maxConnectionOutboundBytes: number | null } } }).codex.responsesWebSocket)
       .toMatchObject({ available: true, maxConnectionOutboundBytes: null })
     for (const path of ["/responses", "/v1/responses", "/azure-api.codex/responses", "/azure-api.codex/v1/responses"]) {
-      expect(await handshake(port, path, "sk_c12_f3_fixture")).toBe(101)
+      let head = ""
+      expect(await handshake(port, path, "sk_c12_f3_fixture", value => { head = value })).toBe(101)
+      // Turn usage counts reasoning in output tokens, as on the HTTP route.
+      expect(head.toLowerCase()).toContain("x-reasoning-included: true")
     }
     expect(await handshake(port, "/v1/responses")).toBe(401)
     expect(await handshake(port, "/v1/responses", "invalid_key")).toBe(401)
@@ -122,10 +126,10 @@ test("native Bun socket warmup is local, then same-socket continuation uses the 
     })
     connectedSocket.send(JSON.stringify({ type: "response.create", model: "model", input: "hello", generate: false, stream: true, store: false }))
     await until(() => messages.some(message => message.type === "response.completed"))
-    expect(messages.map(message => message.type)).toEqual(["response.created", "response.completed"])
-    expect((messages[0]?.response as { id: string }).id).toBe((messages[1]?.response as { id: string }).id)
+    expect(messages.map(message => message.type)).toEqual(["response.created", "response.in_progress", "response.completed"])
+    expect((messages[0]?.response as { id: string }).id).toBe((messages[2]?.response as { id: string }).id)
     expect(upstreamBodies).toHaveLength(0)
-    const warmupId = (messages[1]?.response as { id: string }).id
+    const warmupId = (messages[2]?.response as { id: string }).id
     connectedSocket.send(JSON.stringify({ type: "response.create", model: "model", previous_response_id: warmupId, input: [], stream: true, store: false }))
     await until(() => messages.filter(message => message.type === "response.completed").length === 2)
     expect(upstreamBodies).toHaveLength(1)
@@ -136,22 +140,26 @@ test("native Bun socket warmup is local, then same-socket continuation uses the 
     await until(() => messages.filter(message => message.type === "response.created").length === 3)
     const interruptedId = (messages.findLast(message => message.type === "response.created")?.response as { id: string }).id
     connectedSocket.send(JSON.stringify({ type: "response.interrupt", response_id: interruptedId, mode: "discard_partial_items" }))
-    await until(() => messages.filter(message => message.type === "response.completed").length === 3 && interrupted)
+    await until(() => messages.some(message => message.type === "response.incomplete") && interrupted)
     expect(messages.find(message => message.type === "response.interrupt.accepted")).toMatchObject({ response_id: interruptedId })
+    expect(messages.find(message => message.type === "response.incomplete")).toMatchObject({ response: { id: interruptedId, incomplete_details: { reason: "interrupted" } } })
     connectedSocket.send(JSON.stringify({ type: "response.create", model: "model", previous_response_id: interruptedId, input: "continue", store: false }))
-    await until(() => messages.filter(message => message.type === "response.completed").length === 4)
+    await until(() => messages.filter(message => message.type === "response.completed").length === 3)
     expect(upstreamBodies).toHaveLength(3)
     expect(JSON.stringify(upstreamBodies[2])).toContain("interrupt me")
     expect(JSON.stringify(upstreamBodies[2])).toContain("continue")
     external.exec("UPDATE users SET disabled = 1 WHERE id = 'owner'")
     connectedSocket.send(JSON.stringify({ type: "response.create", model: "model", input: "later", stream: true, store: false }))
     await until(() => messages.some(message => message.type === "error" && message.status === 401))
+    expect(messages.at(-1)).toEqual({ type: "error", status: 401, error: { type: "authentication_error", code: "invalid_api_key", message: "Invalid API key." } })
     expect(upstreamBodies).toHaveLength(3)
-    await until(() => connectedSocket.readyState === WebSocket.CLOSED)
-    expect(connectedSocket.readyState).toBe(WebSocket.CLOSED)
+    // The rejected turn is answered and the socket stays open, as in the reference gateway.
+    await Bun.sleep(50)
+    expect(connectedSocket.readyState).toBe(WebSocket.OPEN)
     const session = sessions.at(-1)
     if (!session) throw new Error("Native socket did not create a Responses session")
     expect(await session.close()).toEqual({ cleanupComplete: true })
+    await until(() => connectedSocket.readyState === WebSocket.CLOSED)
   } finally {
     if (socket && "terminate" in socket) (socket as WebSocket & { terminate(): void }).terminate()
     else socket?.close()

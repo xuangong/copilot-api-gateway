@@ -50,18 +50,25 @@ for (const stamped of [false, true]) test(`interrupt wakes a pending read, disca
       codec: new AffinityCodec({ ownerId: "owner", apiKeyId: "key", version: 1, keyId: "kid", secret: new Uint8Array(32).fill(3) }),
     } : undefined,
   })
-  expect(turn.interrupt("r")).toBe(false)
+  expect(turn.interrupt("r")).toBe("not_found")
   const events = Array.fromAsync(turn.events)
   await source.pending
-  expect(turn.interrupt("different")).toBe(false)
+  expect(turn.interrupt("different")).toBe("not_found")
   expect(upstream.signal.aborted).toBe(false)
-  expect(turn.interrupt("r")).toBe(true)
-  expect(turn.interrupt("r")).toBe(true)
+  expect(turn.interrupt("r")).toBe("accepted")
+  expect(turn.interrupt("r")).toBe("settled")
   const wire = await events
   expect(upstream.signal.aborted).toBe(true)
   expect(turn.abortController.signal.aborted).toBe(false)
-  expect(wire.filter(event => event.type === "response.completed")).toHaveLength(1)
-  expect(wire.at(-1)).toMatchObject({ type: "response.completed", response: { status: "completed" } })
+  // The open item ends with a notice, then the turn ends as interrupted.
+  const notices = wire.filter(event => (event.type as string) === "response.output_item.interrupted")
+  // Client-visible positions: affinity prepends its reasoning carrier.
+  expect(notices).toEqual([expect.objectContaining({ response_id: "r", item_id: "partial", output_index: stamped ? 4 : 3 })])
+  expect(wire.indexOf(notices[0]!)).toBe(wire.length - 2)
+  expect(wire.filter(event => event.type === "response.completed")).toHaveLength(0)
+  expect(wire.at(-1)).toMatchObject({ type: "response.incomplete", response: { id: "r", status: "incomplete", incomplete_details: { reason: "interrupted" } } })
+  expect(JSON.stringify(wire.at(-1))).toContain("retain")
+  expect(JSON.stringify(wire.at(-1))).not.toContain("discard")
   expect(saved).toHaveLength(1)
   expect(JSON.stringify(saved)).toContain("retain")
   expect(JSON.stringify(saved)).not.toContain("discard")
@@ -78,8 +85,8 @@ test("an interrupted producer that cannot close still reports incomplete cleanup
   const turn = createResponsesTurn(llmEventResult(source.source, identity), { wantsStream: true })
   const events = Array.fromAsync(turn.events)
   await source.pending
-  expect(turn.interrupt("r")).toBe(true)
-  expect((await events).at(-1)?.type).toBe("response.completed")
+  expect(turn.interrupt("r")).toBe("accepted")
+  expect((await events).at(-1)?.type).toBe("response.incomplete")
   expect(await turn.completion).toMatchObject({ outcome: "completed", cleanupComplete: false })
   expect(await turn.facts).toMatchObject({ rawCleanupComplete: false })
 })
@@ -90,7 +97,7 @@ test("disconnect after interrupt remains cancellation and cannot save a syntheti
   const turn = createResponsesTurn(llmEventResult(source.source, identity), { wantsStream: true, onCompleted: async () => { saved++ } })
   const events = Array.fromAsync(turn.events)
   await source.pending
-  expect(turn.interrupt("r")).toBe(true)
+  expect(turn.interrupt("r")).toBe("accepted")
   turn.abortController.abort()
   expect((await events).map(event => event.type)).toEqual(["response.created"])
   expect(await turn.completion).toEqual({ outcome: "cancelled", cleanupComplete: true })
@@ -104,7 +111,7 @@ test("interrupt crossing a selected completion preserves its authoritative outpu
   const turn = createResponsesTurn(llmEventResult(source.source, identity), { wantsStream: true, upstreamAbortController: upstream })
   const events = Array.fromAsync(turn.events)
   await source.pending
-  expect(turn.interrupt("r")).toBe(true)
+  expect(turn.interrupt("r")).toBe("settled")
   expect(upstream.signal.aborted).toBe(false)
   await source.source.return?.()
   expect((await events).at(-1)).toEqual(terminal)
@@ -119,28 +126,28 @@ test("interrupt during the completion save barrier does not duplicate or replace
   const turn = createResponsesTurn(llmEventResult(source(), identity), { wantsStream: true, onCompleted: async () => { saves++; saving.resolve(); await release.promise } })
   const events = Array.fromAsync(turn.events)
   await saving.promise
-  expect(turn.interrupt("r")).toBe(true)
+  expect(turn.interrupt("r")).toBe("settled")
   release.resolve()
   expect((await events).filter(event => event.type === "response.completed")).toHaveLength(1)
   expect(saves).toBe(1)
   expect(await turn.completion).toMatchObject({ outcome: "completed", cleanupComplete: true })
 })
 
-test("interrupt crossing a selected incomplete terminal is acknowledged and preserves it", async () => {
+test("interrupt crossing a selected incomplete terminal is moot and preserves it", async () => {
   const incomplete: ResponsesStreamEvent = { type: "response.incomplete", response: { ...response, status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } }
   const source = held([created, incomplete])
   const upstream = new AbortController()
   const turn = createResponsesTurn(llmEventResult(source.source, identity), { wantsStream: true, upstreamAbortController: upstream })
   const events = Array.fromAsync(turn.events)
   await source.pending
-  expect(turn.interrupt("r")).toBe(true)
+  expect(turn.interrupt("r")).toBe("settled")
   expect(upstream.signal.aborted).toBe(false)
   await source.source.return?.()
-  expect((await events).at(-1)).toMatchObject({ type: "response.incomplete" })
+  expect((await events).at(-1)).toMatchObject({ type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" } } })
   expect(await turn.completion).toMatchObject({ outcome: "incomplete" })
 })
 
-test("an interrupt after the stream has failed is refused, not accepted ahead of the error", async () => {
+test("an interrupt after the stream has failed is moot, never accepted ahead of the error", async () => {
   let reads = 0
   const source: AsyncIterableIterator<ProtocolFrame<ResponsesStreamEvent>> = {
     [Symbol.asyncIterator]() { return this },
@@ -154,7 +161,7 @@ test("an interrupt after the stream has failed is refused, not accepted ahead of
   const events = turn.events[Symbol.asyncIterator]()
   expect((await events.next()).value).toMatchObject({ type: "response.created" })
   expect((await events.next()).value).toMatchObject({ type: "error" })
-  expect(turn.interrupt("r")).toBe(false)
+  expect(turn.interrupt("r")).toBe("settled")
   expect((await events.next()).done).toBe(true)
   expect(await turn.completion).toMatchObject({ outcome: "failed" })
 })

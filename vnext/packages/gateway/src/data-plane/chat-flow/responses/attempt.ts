@@ -331,13 +331,18 @@ async function selectResponsesAttempt(args: ResponsesAttemptArgs) {
 export async function validateResponsesAttempt(args: ResponsesAttemptArgs): Promise<ResponsesAttemptResult> {
   const selection = await selectResponsesAttempt(args)
   if ("type" in selection) return selection
+  // A Codex prewarm is answered as the reference gateway answers it: an empty
+  // completed response with zero usage, through the full lifecycle sequence.
   const response: ResponsesResult & { created_at: number; store: false } = {
     id: `resp_${crypto.randomUUID().replaceAll("-", "")}`, object: "response", created_at: Math.floor(Date.now() / 1000),
     status: "completed", model: selection.bareModel, output: [], error: null, incomplete_details: null, store: false,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
   }
   async function* events(): AsyncGenerator<ProtocolFrame<ResponsesStreamEvent>> {
-    yield eventFrame({ type: "response.created", sequence_number: 0, response: { ...response, status: "in_progress" } })
-    yield eventFrame({ type: "response.completed", sequence_number: 1, response })
+    const { usage: _usage, ...pending } = response
+    yield eventFrame({ type: "response.created", sequence_number: 0, response: { ...pending, status: "in_progress" } })
+    yield eventFrame({ type: "response.in_progress", sequence_number: 1, response: { ...pending, status: "in_progress" } })
+    yield eventFrame({ type: "response.completed", sequence_number: 2, response })
   }
   return llmEventResult(events(), { incomingModel: args.telemetryCtx.incomingModel, model: selection.bareModel,
     modelKey: selection.bareModel, upstream: selection.binding.upstream, cost: null })

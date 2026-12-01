@@ -48,6 +48,17 @@ export type RespondResponsesInput =
 
 const SNAPSHOT_FAILURE = "Unable to persist response continuation state."
 
+/** Marks the turn's own failure event, so a transport can tell it from an
+ * upstream `error` event it forwards as-is. Symbol keys never serialize. */
+export const RESPONSES_TURN_FAILURE: unique symbol = Symbol("responses.turn.failure")
+export const isResponsesTurnFailure = (event: unknown): boolean =>
+  !!event && typeof event === "object" && (event as { [RESPONSES_TURN_FAILURE]?: unknown })[RESPONSES_TURN_FAILURE] === true
+
+/** `accepted` starts an interruption; `settled` means the response already ended
+ * or is already being interrupted, so the request is moot; `not_found` names no
+ * response this turn has started. */
+export type ResponsesInterruptResult = "accepted" | "settled" | "not_found"
+
 const reusableResponse = (body: unknown): body is CompletedResponsesSnapshot => {
   if (!body || typeof body !== "object") return false
   const response = body as Record<string, unknown>
@@ -222,8 +233,9 @@ export interface ResponsesTurn {
   readonly wantsStream: boolean
   readonly mergedInputItems: readonly unknown[]
   recordSentPayloadBytes(byteLength: number): void
-  /** Graceful protocol interruption; transport cancellation remains an abort. */
-  interrupt(responseId: string): boolean
+  /** Graceful protocol interruption; transport cancellation remains an abort.
+   * `responseId` is the client-visible id from this turn's `response.created`. */
+  interrupt(responseId: string): ResponsesInterruptResult
 }
 
 export interface PreparedResponsesTurn {
@@ -274,12 +286,13 @@ export function createResponsesTurn(
   // cannot be accepted (the client would get "accepted" and then an error).
   let failing = false
   let created: ResponsesResult | undefined
+  // The id the client saw: affinity egress can rewrite the upstream id.
+  let visibleCreatedId: string | undefined
   let terminal: ResponsesStreamEvent | undefined
-  function interrupt(responseId: string): boolean {
-    if (abortController.signal.aborted || settled || failing || created?.id !== responseId) return false
-    // A completion already selected is delivered unchanged; incomplete is one too.
-    if (terminal) return terminal.type === "response.completed" || terminal.type === "response.incomplete"
-    if (interruptRequested) return true
+  function interrupt(responseId: string): ResponsesInterruptResult {
+    if (responseId !== (visibleCreatedId ?? created?.id)) return "not_found"
+    // A selected terminal, a failure or a prior interruption already ends it.
+    if (abortController.signal.aborted || settled || failing || terminal || interruptRequested) return "settled"
     interruptRequested = true
     // Stop generation, but keep the downstream alive to deliver the explicit
     // interrupt completion and save only fully closed items for continuation.
@@ -288,7 +301,7 @@ export function createResponsesTurn(
     options.telemetryCtx?.metrics?.finish("cancelled")
     readController.abort()
     upstreamAbortController.abort()
-    return true
+    return "accepted"
   }
   const onAbort = (): void => {
     readController.abort()
@@ -465,6 +478,18 @@ export function createResponsesTurn(
     yield* source.frames
   }
 
+  // Client-visible items opened but not closed, for the interruption notice.
+  const pendingItems = new Map<number, string>()
+  let nextSequence = 0
+  function trackVisible(event: ResponsesStreamEvent): void {
+    const value = event as { type: string; sequence_number?: unknown; output_index?: unknown; item?: { id?: unknown }; response?: { id?: unknown } }
+    if (typeof value.sequence_number === "number") nextSequence = Math.max(nextSequence, value.sequence_number + 1)
+    if (value.type === "response.created" && typeof value.response?.id === "string") visibleCreatedId ??= value.response.id
+    if (typeof value.output_index !== "number") return
+    if (value.type === "response.output_item.added" && typeof value.item?.id === "string") pendingItems.set(value.output_index, value.item.id)
+    if (value.type === "response.output_item.done") pendingItems.delete(value.output_index)
+  }
+
   async function* run(): AsyncGenerator<ResponsesStreamEvent> {
     running = true
     const output = new ResponsesFinalOutput()
@@ -498,6 +523,7 @@ export function createResponsesTurn(
         const observed = output.observe(event)
         if (!options.wantsStream) continue
         for (const canonical of await origin.responsesEvent(await egress.responseEvent(observed))) {
+          trackVisible(canonical)
           if (!abortController.signal.aborted) { options.telemetryCtx?.metrics?.observeOutput("responses", canonical); yield canonical }
         }
       }
@@ -518,11 +544,23 @@ export function createResponsesTurn(
         yield prefix
       }
       if (abortController.signal.aborted) return
+      let interruptedTerminal: ResponsesStreamEvent | undefined
       if (interruptRequested && terminal.type === "response.completed") {
         // Filter after affinity projection, which correlates ID-less closed
         // items by position. Added/delta-only items were never accumulated.
         terminal = { ...terminal, response: { ...terminal.response, output: terminal.response.output.filter(item =>
           !("status" in item) || item.status === undefined || item.status === "completed") } }
+        // The client sees the interruption as the reference gateway and the
+        // Codex backend state it: each open item ends, then `response.incomplete`
+        // with reason `interrupted`. Its closed items stay a reusable snapshot.
+        const responseId = visibleCreatedId ?? terminal.response.id
+        if (options.wantsStream) for (const [outputIndex, itemId] of [...pendingItems].sort(([left], [right]) => left - right)) {
+          if (abortController.signal.aborted) return
+          const notice = { type: "response.output_item.interrupted", response_id: responseId, item_id: itemId, output_index: outputIndex, sequence_number: nextSequence++ } as unknown as ResponsesStreamEvent
+          options.telemetryCtx?.metrics?.observeOutput("responses", notice)
+          yield notice
+        }
+        interruptedTerminal = { type: "response.incomplete", sequence_number: nextSequence, response: { ...terminal.response, status: "incomplete", incomplete_details: { reason: "interrupted" } } } as unknown as ResponsesStreamEvent
       }
       if (terminal.type === "response.completed") {
         await persistCompleted(terminal.response, options, save => {
@@ -531,6 +569,7 @@ export function createResponsesTurn(
         })
         outcome = reusableResponse(terminal.response) ? "completed" : "incomplete"
         if (outcome === "completed") reusable = terminal.response as CompletedResponsesSnapshot
+        if (interruptedTerminal) terminal = interruptedTerminal
       } else outcome = terminal.type === "response.incomplete" ? "incomplete" : "failed"
       if (outcome === "failed") { state?.failedAfter(); upstreamAbortController.abort() }
       if (!abortController.signal.aborted) {
@@ -547,7 +586,7 @@ export function createResponsesTurn(
         state?.failedAfter()
         const message = error instanceof Error ? error.message : "Response stream failed."
         options.dump?.failed(message)
-        const failure = { type: "error", message } as ResponsesStreamEvent
+        const failure = { type: "error", message, [RESPONSES_TURN_FAILURE]: true } as unknown as ResponsesStreamEvent
         canonicalBody = responsesTerminalBody(failure)
         yield failure
       }

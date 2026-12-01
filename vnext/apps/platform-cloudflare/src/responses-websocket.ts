@@ -94,7 +94,8 @@ export function createResponsesWebSocketHandler({ app }: { readonly app: Respons
         withBackground(background, () => closeSession(new Error("Native WebSocket error.")))
       })
       server.accept()
-      return new Response(null, { status: 101, webSocket: client })
+      // Turn usage counts reasoning in output tokens, as on the HTTP route.
+      return new Response(null, { status: 101, webSocket: client, headers: { "x-reasoning-included": "true" } })
     } catch (error) {
       return upgradeFailure(error)
     }
