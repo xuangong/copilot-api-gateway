@@ -11,7 +11,8 @@ export type AffinityProtocol = "responses" | "messages" | "chat_completions" | "
 export type AffinityCandidateClass = "exact" | "compatible" | "degraded" | "unavailable"
 type JsonObject = Record<string, unknown>
 type Path = readonly (string | number)[]
-interface Slot { key: string; field: AffinityField }
+/** Companion bindings earlier issuance may have used; ingress retries them. */
+interface Slot { key: string; field: AffinityField; legacyBlocks?: readonly string[] }
 interface Block { path: Path; slots: Slot[]; required: boolean; unsafeToRemove: boolean }
 interface OwnedBlock extends Block { decoded: Array<{ key: string; state: Extract<DecodedAffinity, { kind: "owned" }> }> }
 interface OriginBlock extends Block { origin: { key: string; state: Extract<DecodedAffinity, { kind: "origin" }> } }
@@ -59,12 +60,20 @@ export async function stampChatReasoningDetails(details: readonly unknown[], tar
     ? { ...detail, data: await codec.encode(detail.data, target, CHAT_DETAIL_SLOT.field) } : detail))
 }
 
-function slots(protocol: AffinityProtocol, item: JsonObject, carried = true): Slot[] {
+function slots(protocol: AffinityProtocol, item: JsonObject, carried = true, siblings: readonly unknown[] = []): Slot[] {
   const origin = (key: string) => carried && typeof item[key] === "string" && hasAffinityVersion(item[key], [2, 4])
   if (protocol === "chat_completions") return typeof item.reasoning_opaque === "string"
     ? [{ key: "reasoning_opaque", field: { domain: "chat_completions/reasoning/reasoning_opaque", ...(origin("reasoning_opaque") ? {} : { block: JSON.stringify({ reasoning_text: chatReasoningText(item) ?? "" }) }) } }] : []
+  // Gemini clients relocate and merge signatures (Antigravity moves a thought
+  // Part's signature onto the turn's content and concatenates streamed text), so
+  // the signature binds only its field and original bytes, as in the reference
+  // gateway. Signatures issued with a Part as companion keep verifying against
+  // the Part carrying them or, when the client moved them, a sibling Part.
   if (protocol === "gemini") return typeof item.thoughtSignature === "string"
-    ? [{ key: "thoughtSignature", field: { domain: "gemini/part/thoughtSignature", ...(origin("thoughtSignature") ? {} : { block: JSON.stringify(canonical(Object.fromEntries(Object.entries(item).filter(([key]) => key !== "thoughtSignature")))) }) } }] : []
+    ? [{ key: "thoughtSignature", field: { domain: "gemini/part/thoughtSignature" },
+      // A merged value may lead with an origin frame, so offer them regardless.
+      ...(carried ? { legacyBlocks: [item, ...siblings.filter(part => part !== item)].filter(object)
+        .map(part => JSON.stringify(canonical(Object.fromEntries(Object.entries(part).filter(([key]) => key !== "thoughtSignature"))))) } : {}) }] : []
   const type = item.type
   if (typeof type !== "string") return []
   let keys: string[] = []
@@ -95,6 +104,13 @@ async function decodeSlot(protocol: AffinityProtocol, item: JsonObject, slot: Sl
   try {
     return await codec.decode(value, slot.field)
   } catch (error) {
+    if (error instanceof InvalidAffinityStateError) for (const block of slot.legacyBlocks ?? []) {
+      try {
+        return await codec.decode(value, { ...slot.field, block })
+      } catch (legacyError) {
+        if (!(legacyError instanceof InvalidAffinityStateError)) throw legacyError
+      }
+    }
     if (!(error instanceof InvalidAffinityStateError) || protocol !== "responses" || item.type !== "reasoning"
       || !emptyReasoningContent(item.content) || !hasAffinityVersion(value, [1, 3]) || slot.field.block === undefined) throw error
     // Keep issued v1 companions unchanged for rollback readers. After an exact
@@ -189,7 +205,7 @@ async function blocks(protocol: AffinityProtocol, body: JsonObject): Promise<Blo
       content.parts.forEach((part, partIndex) => {
         if (!object(part)) return
         const optional = part.thought === true && typeof part.text === "string" && Object.keys(part).every(key => ["text", "thought", "thoughtSignature"].includes(key))
-        found.push({ path: ["contents", index, "parts", partIndex], slots: slots(protocol, part), required: !optional, unsafeToRemove: content.role !== "model" || hasTool })
+        found.push({ path: ["contents", index, "parts", partIndex], slots: slots(protocol, part, true, content.parts as unknown[]), required: !optional, unsafeToRemove: content.role !== "model" || hasTool })
       })
     })
   } else if (protocol === "chat_completions") {

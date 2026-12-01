@@ -51,7 +51,7 @@ test("Chat optional reasoning projection still removes a reasoning-only assistan
   }
 })
 
-test("Gemini binds whole semantic Parts without position and treats signed tool state as required", async () => {
+test("Gemini binds its signature, not the Part it rides on, and treats signed tool state as required", async () => {
   const raw = { functionCall: { id: "call", name: "f", args: { signature: "business", encrypted_content: "business" } }, thoughtSignature: "opaque" }
   const signed = await stampAffinityItem("gemini", raw, target, codec)
   expect(String(signed.thoughtSignature).startsWith(AFFINITY_MARKER)).toBe(true)
@@ -59,7 +59,12 @@ test("Gemini binds whole semantic Parts without position and treats signed tool 
   expect(plan.hasRequiredOwned).toBe(true)
   expect(plan.classify(undefined)).toBe("unavailable")
   expect(plan.materialize(target)).toEqual({ contents: [{ role: "model", parts: [{ text: "visible" }, raw] }] })
-  await expect(analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [{ ...signed, functionCall: { ...raw.functionCall, id: "other" } }] }] }, codec)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+  // Clients relocate Gemini signatures across a turn's Parts, as the reference
+  // gateway allows; the upstream still validates the restored native signature.
+  expect((await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [{ ...signed, functionCall: { ...raw.functionCall, id: "other" } }] }] }, codec)).materialize(target))
+    .toEqual({ contents: [{ role: "model", parts: [{ ...raw, functionCall: { ...raw.functionCall, id: "other" } }] }] })
+  const forged = String(signed.thoughtSignature).slice(0, -8) + (String(signed.thoughtSignature).slice(-8, -7) === "A" ? "B" : "A") + String(signed.thoughtSignature).slice(-7)
+  await expect(analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [{ ...signed, thoughtSignature: forged }] }] }, codec)).rejects.toBeInstanceOf(InvalidAffinityStateError)
   const thought = await stampAffinityItem("gemini", { text: " \n ", thought: true, thoughtSignature: "sig" }, target, codec)
   expect((await analyzeAffinityRequest("gemini", { contents: [{ role: "model", parts: [thought, { text: "answer" }] }] }, codec)).materialize(undefined)).toEqual({ contents: [{ role: "model", parts: [{ text: "answer" }] }] })
 })
@@ -299,4 +304,19 @@ test("opaque Chat input cannot select a dialect interceptor that discards its si
   const provider: LlmModelProvider = { name: "fixture", kind: "custom", supportedEndpoints: ["chat_completions"], getPricingForModelKey: () => null, getModels: async () => ({ object: "list", data: [] }), probe: async () => ({ ok: true }), fetch: async () => { throw new Error("must not infer") }, prepareAffinityExecution: async () => target }
   const binding: LlmProviderBinding = { kind: "custom", upstream: "up", enabledFlags: new Set(["reasoning-content-dialect"]), model: { id: "m", endpoints: { chat_completions: {} } }, provider }
   await expect(selectAffinityCandidate([{ binding, targetEndpoint: "chat_completions" }], context, "m")).rejects.toBeInstanceOf(AffinityRoutingUnavailableError)
+})
+
+test("Gemini signatures issued before content unbinding verify where Antigravity moved and merged them", async () => {
+  const gemini = { domain: "gemini/part/thoughtSignature" }
+  const native = Buffer.from("native thought signature bytes").toString("base64")
+  // Earlier issuance bound the natural signature to its thought Part.
+  const legacy = await codec.encode(native, target, { ...gemini, block: JSON.stringify({ text: "plan", thought: true }) })
+  const origin = await codec.encodeOrigin(target, gemini, { syntheticItem: false })
+  const merged = Buffer.concat([Buffer.from(origin, "base64"), Buffer.from(legacy, "base64")]).toString("base64")
+  const turn = { role: "model", parts: [{ text: "plan", thought: true }, { text: "answer", thoughtSignature: merged }] }
+  const plan = await analyzeAffinityRequest("gemini", { contents: [turn] }, codec)
+  expect(plan.materialize(target)).toEqual({ contents: [{ role: "model", parts: [{ text: "plan", thought: true }, { text: "answer", thoughtSignature: native }] }] })
+  // A sibling binding is accepted only for a sibling that is actually present.
+  const unrelated = { role: "model", parts: [{ text: "other", thought: true }, { text: "answer", thoughtSignature: merged }] }
+  await expect(analyzeAffinityRequest("gemini", { contents: [unrelated] }, codec)).rejects.toBeInstanceOf(InvalidAffinityStateError)
 })

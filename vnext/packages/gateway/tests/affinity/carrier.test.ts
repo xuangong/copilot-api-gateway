@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { AffinityCodec, InvalidAffinityStateError, AFFINITY_MARKER, LEGACY_AFFINITY_MARKER, MAX_AFFINITY_WIRE_CHARS } from "../../src/shared/affinity/carrier.ts"
+import { AffinityCodec, InvalidAffinityStateError, AFFINITY_MARKER, LEGACY_AFFINITY_MARKER, MAX_AFFINITY_WIRE_CHARS, splitConcatenatedAffinityFrames } from "../../src/shared/affinity/carrier.ts"
 import type { AffinityExecutionTarget } from "@vibe-llm/provider-llm"
 
 const target: AffinityExecutionTarget = { provider: "custom", upstreamId: "up", upstreamIncarnation: "inc", credentialSubject: "subject", credentialRevision: "revision", model: "executed-model" }
@@ -66,4 +66,21 @@ test("carriers issued with the legacy text marker still decode", async () => {
   for (const value of [LEGACY_AFFINITY_MARKER, `${LEGACY_AFFINITY_MARKER}9:AAAA`, `${LEGACY_AFFINITY_MARKER}1A${native.slice(16)}`]) {
     await expect(codec().decode(value, field)).rejects.toBeInstanceOf(InvalidAffinityStateError)
   }
+})
+
+test("byte-concatenated Gemini frames split and resolve to the natural value; tampering still fails", async () => {
+  const gemini = { domain: "gemini/part/thoughtSignature" }
+  const signature = Buffer.from(Array.from({ length: 500 }, (_, n) => (n * 7) % 256)).toString("base64")
+  const origin = await codec().encodeOrigin(target, gemini, { syntheticItem: false })
+  const native = await codec().encode(signature, target, gemini)
+  const merged = Buffer.concat([Buffer.from(origin, "base64"), Buffer.from(native, "base64")]).toString("base64")
+  expect(splitConcatenatedAffinityFrames(merged)).toEqual([origin, native])
+  expect(await codec().decode(merged, gemini)).toEqual({ kind: "owned", value: signature, target, synthetic: false })
+  expect(await codec().decode(Buffer.concat([Buffer.from(origin, "base64"), Buffer.from(origin, "base64")]).toString("base64"), gemini)).toEqual({ kind: "origin", target, syntheticItem: false })
+  const twoNatives = Buffer.concat([Buffer.from(native, "base64"), Buffer.from(native, "base64")]).toString("base64")
+  await expect(codec().decode(twoNatives, gemini)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+  const tampered = Buffer.from(merged, "base64")
+  tampered[tampered.length - 40] ^= 1
+  await expect(codec().decode(tampered.toString("base64"), gemini)).rejects.toBeInstanceOf(InvalidAffinityStateError)
+  expect(splitConcatenatedAffinityFrames(native)).toBeUndefined()
 })

@@ -27,6 +27,29 @@ export const hasAffinityVersion = (value: string, versions: readonly number[]): 
   const frame = affinityFrame(value)
   return frame !== undefined && versions.includes(frame.version)
 }
+
+const FRAME_HEADER_BYTES = 12
+const frameHeaders = [1, 2, 3, 4].map(version => ({ version, bytes: decodeOpaqueValue(affinityPrefix(version)).bytes }))
+const headerAt = (bytes: Uint8Array, offset: number): number | undefined =>
+  frameHeaders.find(header => header.bytes.every((byte, index) => bytes[offset + index] === byte))?.version
+
+/** Byte-typed clients merge one turn's streamed signatures by concatenating
+ * their bytes (Antigravity: an origin frame followed by the natural one). A
+ * base64 frame starts with whole-quanta header bytes, so split at each header. */
+export function splitConcatenatedAffinityFrames(value: string): string[] | undefined {
+  if (!value.startsWith(AFFINITY_MARKER) || value.length > MAX_AFFINITY_WIRE_CHARS * 4) return undefined
+  const decoded = decodeOpaqueValue(value)
+  if (decoded.origin !== "base64") return undefined
+  const { bytes } = decoded
+  const starts: Array<{ offset: number; version: number }> = []
+  for (let offset = 0; offset + FRAME_HEADER_BYTES <= bytes.length; offset++) {
+    const version = headerAt(bytes, offset)
+    if (version !== undefined) starts.push({ offset, version })
+  }
+  if (starts.length < 2 || starts[0]?.offset !== 0) return undefined
+  return starts.map(({ offset, version }, index) =>
+    affinityPrefix(version) + encodeOpaqueValue(bytes.subarray(offset + FRAME_HEADER_BYTES, starts[index + 1]?.offset ?? bytes.length), "base64"))
+}
 export const MAX_AFFINITY_PAYLOAD_BYTES = 1024 * 1024
 export const MAX_AFFINITY_TRAILER_BYTES = 8192
 export const MAX_AFFINITY_WIRE_CHARS = Math.ceil((MAX_AFFINITY_PAYLOAD_BYTES + MAX_AFFINITY_TRAILER_BYTES + 2) / 3) * 4 + 32
@@ -129,6 +152,20 @@ export class AffinityCodec {
   }
 
   async decode(value: string, field: AffinityField): Promise<DecodedAffinity> {
+    try {
+      return await this.decodeFrame(value, field)
+    } catch (error) {
+      const frames = splitConcatenatedAffinityFrames(value)
+      if (!frames) throw error
+      // Every merged frame must authenticate; the natural one carries the native value.
+      const decoded = await Promise.all(frames.map(frame => this.decodeFrame(frame, field)))
+      const owned = decoded.filter(state => state.kind === "owned")
+      if (owned.length > 1) throw new InvalidAffinityStateError()
+      return owned[0] ?? decoded[0]!
+    }
+  }
+
+  private async decodeFrame(value: string, field: AffinityField): Promise<DecodedAffinity> {
     const frame = affinityFrame(value)
     if (!frame) return { kind: "foreign", value }
     try {
