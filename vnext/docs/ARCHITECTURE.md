@@ -655,6 +655,20 @@ wrangler.toml:
 `d1 migrations apply` 再 `wrangler deploy`,顺序反了会导致代码引用还没建的表
 而返回 500。
 
+`deploy:full`(`apps/platform-cloudflare/scripts/deploy.ts`)在改动任何东西之前:
+
+- 记下当前线上 Worker version 和 D1 Time Travel bookmark,打印两条回退命令,
+  并追加到 `apps/platform-cloudflare/.deploy-history.jsonl`(gitignored):
+  - `bunx wrangler rollback <version>` —— 只回退代码,已应用的 migration 不动;
+  - `bunx wrangler d1 time-travel restore copilot-db --bookmark=<b>` —— 把 D1
+    倒回部署前,**会丢掉此后所有写入**,只在 schema 变更本身必须撤销时用。
+- 新 version 的 message 是 `<commit sha 前 12 位>[+dirty] <commit 标题>`,
+  `wrangler deployments list` 里能直接对上代码。
+
+Dashboard 的 JS/CSS 不再打进 Worker:`build:ui` 产出带内容哈希的
+`dist/assets/_dashboard/*`,CF 由 Workers Static Assets 直接服务(不进 Worker),
+Bun/Docker 由 `apps/platform-bun/src/dashboard-assets.ts` 从磁盘服务。
+
 ---
 
 ## 附:排障 checklist
