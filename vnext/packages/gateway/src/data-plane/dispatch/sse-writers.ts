@@ -25,6 +25,7 @@
 import type { SourceApi } from './pair-selector.ts'
 import {
   COMMENT_KEEPALIVE_FRAME,
+  GEMINI_KEEPALIVE_FRAME,
   MESSAGES_KEEPALIVE_FRAME,
   startSseKeepalive,
 } from '../chat-flow/shared/sse-keepalive.ts'
@@ -63,7 +64,7 @@ export function encodeClientSSE(
     async start(controller) {
       const keepalive = startSseKeepalive(
         controller,
-        source === 'messages' ? MESSAGES_KEEPALIVE_FRAME : COMMENT_KEEPALIVE_FRAME,
+        source === 'messages' ? MESSAGES_KEEPALIVE_FRAME : source === 'gemini' ? GEMINI_KEEPALIVE_FRAME : COMMENT_KEEPALIVE_FRAME,
       )
       try {
         for await (const evt of events) {

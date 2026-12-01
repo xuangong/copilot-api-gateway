@@ -25,6 +25,14 @@ export const SSE_KEEPALIVE_MS = 15_000
  */
 export const MESSAGES_KEEPALIVE_FRAME = 'event: ping\ndata: {"type":"ping"}\n\n'
 export const COMMENT_KEEPALIVE_FRAME = ': keepalive\n\n'
+/**
+ * GenerateContent defines no keep-alive event, and Google's SDKs reject SSE
+ * comments: the Go SDK (Antigravity CLI) requires every `\n\n`-delimited block
+ * to start with `data:` and aborts with `invalid stream chunk: : keepalive`.
+ * All official SDKs skip an empty event, which still resets proxy idle timers.
+ * A lone `\n` would glue onto the next block, so the frame is a whole event.
+ */
+export const GEMINI_KEEPALIVE_FRAME = '\n\n'
 
 export interface SseKeepalive {
   /** Record real stream activity; resets the idle window. */

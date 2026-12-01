@@ -2,7 +2,7 @@ import { validateEventProducer } from "../shared/producer-ownership"
 import { collectProducerResult } from "../shared/collect-producer-result"
 import { withCanonicalCompletion } from "@vibe-core/chat-flow-kit"
 import { demandSse } from "../shared/demand-sse"
-import { COMMENT_KEEPALIVE_FRAME } from "../shared/sse-keepalive"
+import { GEMINI_KEEPALIVE_FRAME } from "../shared/sse-keepalive"
 import { canonicalCancellation, canonicalJsonResponse } from "../shared/canonical-response"
 import { AffinityEgress, guardAffinityFrames } from "../../../shared/affinity/egress"
 import type { AffinityExecutionState } from "../../../shared/affinity/context"
@@ -160,7 +160,7 @@ const renderEventsAsSSE = (
   const body = demandSse({
     events: observedEvents(),
     background: options.telemetryCtx || options.dump ? waitUntil : undefined,
-    keepalive: COMMENT_KEEPALIVE_FRAME,
+    keepalive: GEMINI_KEEPALIVE_FRAME,
     signal: options.downstreamAbortController?.signal,
     serialize: event => isGeminiErrorEvent(event)
       ? JSON.stringify(event)
