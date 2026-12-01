@@ -5,6 +5,7 @@ import { startDeviceSync } from "@vibe-llm/gateway/sync"
 import { bootstrapBunPlatform } from "./bootstrap.ts"
 import { createMaintenanceSweep } from "./maintenance-sweep.ts"
 import { createResponsesWebSocketHandlers } from "./responses-websocket.ts"
+import { serveDashboardAsset } from "./dashboard-assets.ts"
 
 const dbPath = process.env.VNEXT_DB_PATH ?? ".vnext-local.sqlite"
 const { db } = bootstrapBunPlatform({
@@ -20,6 +21,13 @@ setInterval(() => { void sweep() }, 60_000).unref()
 // Cloudflare Workers never run this.
 startDeviceSync()
 
+// Cloudflare serves the dashboard bundle through Workers Static Assets; here
+// the same hashed files come from disk ahead of the gateway.
+function withDashboardAssets<H extends { fetch: (request: Request, server: never) => unknown }>(handlers: H): H {
+  const fetch = handlers.fetch
+  return { ...handlers, fetch: (request: Request, server: never) => serveDashboardAsset(request) ?? fetch(request, server) }
+}
+
 // Docker compose sets PORT=41414; bare local runs fall back to 8788.
 const port = Number(process.env.PORT ?? 8788)
 Bun.serve({
@@ -28,7 +36,7 @@ Bun.serve({
   // streaming, so a model that thinks quietly gets its connection reset
   // mid-answer. 255 is the documented maximum.
   idleTimeout: 255,
-  ...createResponsesWebSocketHandlers({ app }),
+  ...withDashboardAssets(createResponsesWebSocketHandlers({ app })),
 })
 console.log(`vnext gateway (bun) listening on http://localhost:${port}`)
 console.log(`  sqlite file: ${dbPath}`)

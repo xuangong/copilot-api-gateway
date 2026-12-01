@@ -1,9 +1,13 @@
 #!/usr/bin/env bun
-// Build the React dashboard into a single JS + CSS bundle that the gateway
-// inlines into the /dashboard HTML response. Mirrors the main repo's
-// scripts/build-dashboard.ts; outputs land alongside the source-of-truth
-// `page.ts` so its `./dist/dashboard.{js,css}.txt` imports just work.
+// Build the React dashboard into one JS + CSS bundle, published as
+// content-hashed static files under dist/assets/_dashboard/. Cloudflare serves
+// that directory through Workers Static Assets (wrangler.jsonc `assets`), the
+// Bun server from disk; page.ts only references them through dist/manifest.json,
+// so the 1 MB+ bundle no longer rides inside the Worker script.
+// Adapted from reference copilot-gateway (dashboard on Workers Static Assets).
 import { $ } from "bun"
+import { createHash } from "node:crypto"
+import { rm } from "node:fs/promises"
 
 const root = `${import.meta.dir}/..`
 const src = `${root}/apps/dashboard/src`
@@ -19,7 +23,6 @@ await Bun.build({
   define: { "process.env.NODE_ENV": '"production"' },
 })
 
-await Bun.write(`${out}/dashboard.js.txt`, Bun.file(`${out}/dashboard.js`))
 
 // Tailwind 4 reads its sources from styles.css (`@source`, relative to the
 // stylesheet), so no content glob or config file is passed here.
@@ -45,6 +48,18 @@ const css = await Bun.file(`${out}/dashboard.css`).text()
 // styles.css alone is large, so check for utilities only the sources produce:
 // the semantic-token classes exist in the output only when a source uses them.
 if (![".bg-brand", ".text-fg-subtle"].every(utility => css.includes(utility))) throw new Error("dashboard.css lacks utilities from the dashboard sources — the @source scan matched nothing")
-await Bun.write(`${out}/dashboard.css.txt`, css)
+const js = await Bun.file(`${out}/dashboard.js`).text()
 
-console.log("[build-dashboard] wrote", `${out}/dashboard.js`, "and dashboard.css")
+// Hashed names make every build's files immutable, so browsers cache them
+// for good and a deploy can never pair a new page with a stale bundle.
+const assets = `${out}/assets`
+await rm(assets, { recursive: true, force: true })
+const hash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16)
+const manifest = { js: `/_dashboard/dashboard.${hash(js)}.js`, css: `/_dashboard/dashboard.${hash(css)}.css` }
+await Bun.write(`${assets}${manifest.js}`, js)
+await Bun.write(`${assets}${manifest.css}`, css)
+// https://developers.cloudflare.com/workers/static-assets/headers/
+await Bun.write(`${assets}/_headers`, "/_dashboard/*\n  Cache-Control: public, max-age=31536000, immutable\n")
+await Bun.write(`${out}/manifest.json`, `${JSON.stringify(manifest, null, 2)}\n`)
+
+console.log("[build-dashboard] wrote", manifest.js, "and", manifest.css, "under", assets)

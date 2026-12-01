@@ -1,17 +1,10 @@
 // Renders the React-based dashboard at /dashboard.
-// JS and CSS are inlined into the worker bundle via text imports so
-// the same Response works on Cloudflare Workers and local Bun.
-// The .txt extension matches wrangler.toml's [[rules]] Text matcher
-// (esbuild does not support `with { type: "text" }`).
-import dashboardJsModule from "./dist/dashboard.js.txt"
-import dashboardCss from "./dist/dashboard.css.txt"
+// The JS and CSS bundles are content-hashed static files (see
+// scripts/build-dashboard.ts): Workers Static Assets serves them on
+// Cloudflare and apps/platform-bun/src/server.ts from disk, so only their
+// paths ride in the worker bundle.
+import manifest from "./dist/manifest.json"
 import { renderI18nScript } from "../i18n"
-
-const dashboardJs = dashboardJsModule as unknown as string
-
-// React's bundle contains a literal "</script>" string that would prematurely
-// close our inline <script> tag. Escape it so the browser parses the whole bundle.
-const safeJs = dashboardJs.replace(/<\/script/gi, "<\\/script")
 
 export function DashboardPage(): string {
   return `<!DOCTYPE html>
@@ -42,11 +35,11 @@ ${renderI18nScript()}
     window.dispatchEvent(new CustomEvent('theme-changed', { detail: next }));
   }
 </script>
-<style>${dashboardCss}</style>
+<link rel="stylesheet" href="${manifest.css}" />
 </head>
 <body class="min-h-screen">
 <div id="app"></div>
-<script type="module">${safeJs}</script>
+<script type="module" src="${manifest.js}"></script>
 </body>
 </html>`
 }

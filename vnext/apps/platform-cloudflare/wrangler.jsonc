@@ -15,6 +15,13 @@
   // and source maps are uploaded so production stack traces stay readable.
   "minify": true,
   "upload_source_maps": true,
+  // The dashboard's content-hashed JS/CSS (scripts/build-dashboard.ts). A
+  // request matching a file there is served without invoking the Worker;
+  // everything else, /dashboard itself included, reaches the Worker as before.
+  // https://developers.cloudflare.com/workers/static-assets/
+  "assets": {
+    "directory": "../../packages/gateway/src/shared/edge/ui-pages/dashboard-app/dist/assets"
+  },
   "rules": [
     { "type": "Text", "globs": ["**/*.txt"], "fallthrough": true }
   ],
