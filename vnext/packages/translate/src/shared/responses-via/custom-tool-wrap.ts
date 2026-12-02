@@ -1,9 +1,16 @@
 import { TranslatorValidationError } from "../../errors.ts"
 
-export function customToolParameters() {
+const SYNTAX_LABELS: Record<string, string> = { lark: "Lark grammar", regex: "Regex" }
+
+/** Targets cannot enforce a grammar, so it rides along as a hint on the wrapped input. Expects a validated format. */
+export function customToolParameters(format?: unknown) {
+  const grammar = format as { type?: string; syntax?: string; definition?: string } | undefined
+  const definition = grammar?.type === "grammar" ? grammar.definition : undefined
+  const syntax = grammar?.syntax ?? ""
+  const label = SYNTAX_LABELS[syntax] ?? (syntax ? `Grammar (${syntax})` : "Grammar")
   return {
     type: "object",
-    properties: { input: { type: "string" } },
+    properties: { input: definition ? { type: "string", description: `${label}: ${definition}` } : { type: "string" } },
     required: ["input"],
     additionalProperties: false,
   } as const

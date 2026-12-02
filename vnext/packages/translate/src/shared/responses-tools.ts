@@ -9,6 +9,13 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
+function isKnownCustomFormat(value: unknown): boolean {
+  const spec = record(value)
+  if (spec?.type === "text") return Object.keys(spec).length === 1
+  return spec?.type === "grammar" && typeof spec.syntax === "string" && typeof spec.definition === "string"
+    && Object.keys(spec).every(key => key === "type" || key === "syntax" || key === "definition")
+}
+
 function validateCallableKinds(tools: Tool[]): void {
   const kinds = new Map<string, string>()
   for (const tool of tools) {
@@ -86,10 +93,8 @@ export function projectResponsesTools(payload: ResponsesPayload): { tools: Respo
       if (typeof value.name !== "string" || value.name.length === 0 || value.namespace !== undefined) {
         throw new TranslatorValidationError("Cannot translate namespaced or unnamed custom tools", "tools")
       }
-      const format = value.format
-      const spec = record(format)
-      if (format !== undefined && (spec?.type !== "text" || Object.keys(spec).some(key => key !== "type"))) {
-        throw new TranslatorValidationError("Cannot enforce custom.format in target function tools", "tools.format")
+      if (value.format !== undefined && !isKnownCustomFormat(value.format)) {
+        throw new TranslatorValidationError("Cannot translate an unrecognized custom tool format", "tools.format")
       }
     }
     if (tool.type === "namespace" || (tool.type === "function" && tool.namespace !== undefined)) {

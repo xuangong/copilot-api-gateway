@@ -105,8 +105,37 @@ for (const [kind, translate] of [
       expect(selected.tools).toHaveLength(1)
     })
 
-    test("rejects constrained custom format and malformed historical calls", () => {
-      expect(() => run({ tools: [{ type: "custom", name: "script", format: { type: "grammar", syntax: "lark", definition: "start: /./" } }] })).toThrow(TranslatorValidationError)
+    // Chat/Messages cannot enforce a grammar, so it rides along as a hint on the wrapped input, as in
+    // floway copilot-gateway packages/translate/src/shared/custom-tool.ts (buildCustomToolInputSchema)
+    // and CLIProxyAPI internal/client/codex/apply-patch/tool.go (Description).
+    test.each([
+      [{ type: "grammar", syntax: "lark", definition: "start: /./" }, "Lark grammar: start: /./"],
+      [{ type: "grammar", syntax: "regex", definition: "[a-z]+" }, "Regex: [a-z]+"],
+      [{ type: "grammar", syntax: "lark", definition: "" }, undefined],
+      [{ type: "text" }, undefined],
+    ])("custom format %j becomes an input hint", (format, hint) => {
+      const target = run({ tools: [{ type: "custom", name: "script", format }] })
+      const tool = (target.tools as Array<Record<string, any>>)[0]!
+      const schema = kind === "chat" ? tool.function.parameters : tool.input_schema
+      expect(schema).toEqual({
+        type: "object",
+        properties: { input: hint === undefined ? { type: "string" } : { type: "string", description: hint } },
+        required: ["input"],
+        additionalProperties: false,
+      })
+    })
+
+    test.each([
+      { type: "grammar" },
+      { type: "grammar", syntax: "lark" },
+      { type: "grammar", syntax: "lark", definition: "start: /./", extra: 1 },
+      { type: "json_schema" },
+      "grammar",
+    ])("rejects unrecognized custom format %j", (format) => {
+      expect(() => run({ tools: [{ type: "custom", name: "script", format }] })).toThrow(TranslatorValidationError)
+    })
+
+    test("rejects malformed historical calls", () => {
       expect(() => run({ input: [{ type: "custom_tool_call", name: "script", call_id: "c", input: 12 }] })).toThrow(TranslatorValidationError)
       expect(() => run({ input: [{ type: "custom_tool_call", name: "script", call_id: "c", input: "x", namespace: 1 }] })).toThrow(TranslatorValidationError)
     })

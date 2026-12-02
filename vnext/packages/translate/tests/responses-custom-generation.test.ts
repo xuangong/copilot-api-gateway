@@ -41,10 +41,10 @@ test("custom schemas are independent per request", () => {
   expect(second.tools[0]?.function.parameters.required).toEqual(["input"])
 })
 
-test("selected kinds exclude disallowed declarations and reject grammar", () => {
+test("selected kinds exclude disallowed declarations and reject malformed grammar", () => {
   const selected = projectResponsesTools({ ...request, tool_choice: { type: "allowed_tools", mode: "auto", tools: [{ type: "custom", name: "execute" }] } } as never)
   expect(selected.tools).toHaveLength(1)
-  expect(() => translateResponsesToChat({ ...request, tools: [{ type: "custom", name: "execute", format: { type: "grammar", syntax: "lark", definition: "start: /./" } }] } as never)).toThrow(TranslatorValidationError)
+  expect(() => translateResponsesToChat({ ...request, tools: [{ type: "custom", name: "execute", format: { type: "grammar", syntax: "lark", definition: "start: /./" } }] } as never)).not.toThrow()
   expect(() => translateResponsesToMessages({ ...request, tools: [{ type: "custom", name: "execute", format: { type: "grammar" } }] } as never)).toThrow(TranslatorValidationError)
   expect(() => translateResponsesToChat({ ...request, tools: [{ type: "custom", name: "execute" }, { type: "function", name: "execute" }] } as never)).toThrow(TranslatorValidationError)
   expect(translateResponsesToChat({ model: "m", input: "q", tool_choice: null } as never).target.tool_choice).toBeUndefined()

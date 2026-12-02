@@ -217,7 +217,7 @@ function translateInput(input: ResponsesPayload['input'], inputBoundaries: Reado
   return { messages, systemParts }
 }
 
-interface ResponsesToolLike { type?: string; name?: string; description?: string; parameters?: unknown }
+interface ResponsesToolLike { type?: string; name?: string; description?: string; parameters?: unknown; format?: unknown }
 
 function translateTools(tools: ResponsesPayload['tools']): ToolLike[] | undefined {
   if (!tools || tools.length === 0) return undefined
@@ -227,7 +227,7 @@ function translateTools(tools: ResponsesPayload['tools']): ToolLike[] | undefine
     out.push({
       name: raw.name,
       ...(raw.description ? { description: raw.description } : {}),
-      ...(raw.type === 'custom' ? { input_schema: customToolParameters() } : raw.parameters ? { input_schema: structuredClone(raw.parameters) } : {}),
+      ...(raw.type === 'custom' ? { input_schema: customToolParameters(raw.format) } : raw.parameters ? { input_schema: structuredClone(raw.parameters) } : {}),
     })
   }
   return out.length > 0 ? out : undefined
