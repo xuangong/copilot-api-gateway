@@ -14,15 +14,17 @@ import { $ } from "bun"
 const DATABASE = "copilot-db"
 const HISTORY = `${import.meta.dir}/../.deploy-history.jsonl`
 $.cwd(`${import.meta.dir}/..`)
+// Newer wrangler prints a banner on stdout before --json output.
+const wranglerJson = (out: string): unknown => JSON.parse(out.slice(out.search(/^[[{]/m)))
 
 const sha = (await $`git rev-parse HEAD`.text()).trim()
 const subject = (await $`git log -1 --format=%s`.text()).trim()
 const dirty = (await $`git status --porcelain --untracked-files=no`.text()).trim() !== ""
 if (dirty) console.warn("[deploy] working tree has uncommitted changes; the version message marks it +dirty")
 
-const status = JSON.parse(await $`bunx wrangler deployments status --json`.quiet().text()) as { versions?: Array<{ version_id: string; percentage: number }> }
+const status = wranglerJson(await $`bunx wrangler deployments status --json`.quiet().text()) as { versions?: Array<{ version_id: string; percentage: number }> }
 const previous = status.versions ?? []
-const { bookmark } = JSON.parse(await $`bunx wrangler d1 time-travel info ${DATABASE} --json`.quiet().text()) as { bookmark: string }
+const { bookmark } = wranglerJson(await $`bunx wrangler d1 time-travel info ${DATABASE} --json`.quiet().text()) as { bookmark: string }
 
 const rollback = previous.length === 1
   ? `bunx wrangler rollback ${previous[0]!.version_id} --message "rollback from ${sha.slice(0, 12)}"`
@@ -43,5 +45,5 @@ try {
   console.error(`[deploy] failed; the commands above restore the previous state (also in .deploy-history.jsonl)`)
   throw error
 }
-const deployed = JSON.parse(await $`bunx wrangler deployments status --json`.quiet().text()) as { versions?: unknown }
+const deployed = wranglerJson(await $`bunx wrangler deployments status --json`.quiet().text()) as { versions?: unknown }
 await Bun.write(HISTORY, `${await Bun.file(HISTORY).text()}${JSON.stringify({ at: new Date().toISOString(), sha, deployed: deployed.versions })}\n`)
