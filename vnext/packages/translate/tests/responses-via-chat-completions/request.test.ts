@@ -153,6 +153,22 @@ describe('translateResponsesToChat', () => {
     expect(out.target.tool_choice).toEqual({ type: 'function', function: { name: 'f' } })
   })
 
+  // Copilot's Gemini Chat backend rejects tool_choice without tools ("tools are required when tool choice is specified").
+  // Reference copilot-gateway openai-chat-completions/as-target/input-from.ts drops the choice the same way.
+  test('tool settings are omitted when no Chat tools survive', () => {
+    for (const tools of [undefined, [], [{ type: 'web_search' }]]) {
+      for (const tool_choice of ['auto', 'none']) {
+        const out = translateResponsesToChat({ model: 'm', input: 'q', tools, tool_choice, parallel_tool_calls: true } as never)
+        expect(out.target.tools).toBeUndefined()
+        expect(out.target).not.toHaveProperty('tool_choice')
+        expect(out.target).not.toHaveProperty('parallel_tool_calls')
+      }
+      expect(() => translateResponsesToChat({ model: 'm', input: 'q', tools, tool_choice: 'required' } as never)).toThrow(TranslatorValidationError)
+    }
+    const kept = translateResponsesToChat({ model: 'm', input: 'q', tools: [{ type: 'function', name: 'f' }], parallel_tool_calls: false } as never)
+    expect(kept.target.parallel_tool_calls).toBe(false)
+  })
+
   test('max_output_tokens → max_tokens; stream passthrough', () => {
     const out = translateResponsesToChat({
       model: 'm', max_output_tokens: 256, stream: false,

@@ -32,7 +32,8 @@ for (const [kind, translate] of [
     test("empty automatic subset disables tools", () => {
       const target = run({ tools: declarations, tool_choice: { type: "allowed_tools", mode: "auto", tools: [] } })
       expect(target.tools).toBeUndefined()
-      expect(target.tool_choice).toEqual(kind === "chat" ? "none" : { type: "none" })
+      if (kind === "chat") expect(target).not.toHaveProperty("tool_choice")
+      else expect(target.tool_choice).toEqual({ type: "none" })
     })
 
     test.each([

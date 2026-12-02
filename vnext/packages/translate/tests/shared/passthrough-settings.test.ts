@@ -19,7 +19,7 @@ describe('request settings survive translation', () => {
   })
 
   it('Responses → Chat keeps cache key, tier, parallelism and verbosity', () => {
-    const { target } = translateResponsesToChat({ model: 'm', input: 'hi', parallel_tool_calls: false, prompt_cache_key: 'k', service_tier: 'flex', text: { verbosity: 'high' } } as never) as unknown as { target: Record<string, unknown> }
+    const { target } = translateResponsesToChat({ model: 'm', input: 'hi', tools: [{ type: 'function', name: 'f' }], parallel_tool_calls: false, prompt_cache_key: 'k', service_tier: 'flex', text: { verbosity: 'high' } } as never) as unknown as { target: Record<string, unknown> }
     expect(target).toMatchObject({ parallel_tool_calls: false, prompt_cache_key: 'k', service_tier: 'flex', verbosity: 'high' })
   })
 

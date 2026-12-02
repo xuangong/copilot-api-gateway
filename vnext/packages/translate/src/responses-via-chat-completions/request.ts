@@ -19,6 +19,7 @@
  *  - `max_output_tokens` maps to `max_tokens`.
  */
 import { copySharedOpenAISettings } from '../shared/passthrough-settings.ts'
+import { TranslatorValidationError } from '../errors.ts'
 import type { ChatPayload } from '@vibe-llm/protocols/chat'
 import type { ResponsesPayload } from '@vibe-llm/protocols/responses'
 
@@ -151,14 +152,14 @@ function translateInput(items: ResponsesInputItem[], inputBoundaries: ReadonlySe
 function translateTools(tools: ResponsesPayload['tools']): ChatPayload['tools'] | undefined {
   if (!tools) return undefined
   const out: NonNullable<ChatPayload['tools']> = []
-  for (const t of tools as Array<{ type: string; name?: string; description?: string; parameters?: unknown }>) {
+  for (const t of tools as Array<{ type: string; name?: string; description?: string; parameters?: unknown; format?: unknown }>) {
     if ((t.type !== 'function' && t.type !== 'custom') || !t.name) continue
     out.push({
       type: 'function',
       function: {
         name: t.name,
         ...(t.description ? { description: t.description } : {}),
-        ...(t.type === 'custom' ? { parameters: customToolParameters() } : t.parameters !== undefined ? { parameters: structuredClone(t.parameters) } : {}),
+        ...(t.type === 'custom' ? { parameters: customToolParameters(t.format) } : t.parameters !== undefined ? { parameters: structuredClone(t.parameters) } : {}),
       },
     } as NonNullable<ChatPayload['tools']>[number])
   }
@@ -208,10 +209,16 @@ export function translateResponsesToChat(source: ResponsesPayload): ResponsesToC
   if (ext.metadata) target.metadata = structuredClone(ext.metadata)
   if (payload.max_output_tokens !== undefined) target.max_tokens = payload.max_output_tokens
   const tools = translateTools(selected.tools)
-  if (tools) target.tools = tools
-  const tc = translateToolChoice(selected.choice)
-  if (tc !== undefined) target.tool_choice = tc
   copySharedOpenAISettings(payload as unknown as Record<string, unknown>, target)
+  // Copilot's Gemini Chat backend rejects tool settings without tools ("tools are required when tool choice is specified").
+  if (tools) {
+    target.tools = tools
+    const tc = translateToolChoice(selected.choice)
+    if (tc !== undefined) target.tool_choice = tc
+  } else {
+    if (selected.choice === 'required') throw new TranslatorValidationError('tool_choice "required" needs at least one function or custom tool', 'tool_choice')
+    delete target.parallel_tool_calls
+  }
   const verbosity = (payload.text as { verbosity?: unknown } | undefined)?.verbosity
   if (typeof verbosity === 'string') target.verbosity = verbosity
 
