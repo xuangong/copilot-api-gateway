@@ -137,6 +137,51 @@ describe('translateResponsesToChat', () => {
     ])
   })
 
+  // Codex /goal injects context while a parallel call is still running, so a later output arrives after
+  // a user message. Copilot's Gemini rejects a tool message that does not follow its tool_calls turn
+  // ("invalid request body", 2026-12-02). CLIProxyAPI's Gemini Responses translator likewise holds
+  // interleaved system/developer messages until the parallel results are complete.
+  test('hoists a tool output separated from its call group by injected messages', () => {
+    const out = translateResponsesToChat({
+      model: 'm',
+      input: [
+        { type: 'message', role: 'user', content: 'q' },
+        { type: 'function_call', call_id: 'call_a', name: 'f', arguments: '{}' },
+        { type: 'function_call', call_id: 'call_b', name: 'g', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_a', output: 'ra' },
+        { type: 'message', role: 'user', content: 'goal context' },
+        { type: 'message', role: 'developer', content: 'note' },
+        { type: 'function_call_output', call_id: 'call_b', output: 'rb' },
+        { type: 'message', role: 'user', content: 'next' },
+      ],
+    } as never)
+    expect(out.target.messages).toEqual([
+      { role: 'user', content: 'q' },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'call_a', type: 'function', function: { name: 'f', arguments: '{}' } },
+        { id: 'call_b', type: 'function', function: { name: 'g', arguments: '{}' } },
+      ] },
+      { role: 'tool', tool_call_id: 'call_a', content: 'ra' },
+      { role: 'tool', tool_call_id: 'call_b', content: 'rb' },
+      { role: 'user', content: 'goal context' },
+      { role: 'system', content: 'note' },
+      { role: 'user', content: 'next' },
+    ])
+  })
+
+  test('does not hoist a tool output past a later assistant turn', () => {
+    const out = translateResponsesToChat({
+      model: 'm',
+      input: [
+        { type: 'function_call', call_id: 'call_a', name: 'f', arguments: '{}' },
+        { type: 'message', role: 'user', content: 'u' },
+        { type: 'message', role: 'assistant', content: 'a' },
+        { type: 'function_call_output', call_id: 'call_a', output: 'ra' },
+      ],
+    } as never)
+    expect(out.target.messages.map((m) => m.role)).toEqual(['assistant', 'user', 'assistant', 'tool'])
+  })
+
   test('tools + tool_choice translation', () => {
     const out = translateResponsesToChat({
       model: 'm',

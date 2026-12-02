@@ -146,6 +146,25 @@ function translateInput(items: ResponsesInputItem[], inputBoundaries: ReadonlySe
     }
   }
   flushImages()
+  return groupToolResults(out)
+}
+
+/** Chat needs each call's tool message right after its tool_calls turn; messages injected mid-call move after the group. */
+function groupToolResults(messages: ChatMessage[]): ChatMessage[] {
+  const out = [...messages]
+  for (let i = 0; i < out.length; i++) {
+    const head = out[i]
+    if (head?.role !== 'assistant' || !head.tool_calls) continue
+    const pending = new Set(head.tool_calls.map((c) => c.id))
+    let end = i + 1
+    for (let j = i + 1; j < out.length && out[j]?.role !== 'assistant' && pending.size > 0; j++) {
+      const m = out[j]
+      if (m?.role !== 'tool' || !pending.has(m.tool_call_id)) continue
+      pending.delete(m.tool_call_id)
+      if (j !== end) out.splice(end, 0, ...out.splice(j, 1))
+      end++
+    }
+  }
   return out
 }
 
