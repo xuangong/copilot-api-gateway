@@ -77,7 +77,7 @@ describe("pricing lookup", () => {
     ["gemini-3.6-flash", { input: 0.75, cache_read: 0.075, output: 3.75 }],
     ["gemini-3.7-flash", { input: 0.75, cache_read: 0.075, output: 3.75 }],
     ["gemini-3.8-flash", { input: 0.75, cache_read: 0.075, output: 3.75 }],
-    ["gemini-4-argon", { input: 2, cache_read: 0.1, output: 10 }],
+    ["gemini-4-argon", { input: 4, cache_read: 0.2, output: 20 }],
     ["grok-4.5", { input: 2, cache_read: 0.5, output: 6 }],
     ["grok-4.6", { input: 2, cache_read: 0.5, output: 6 }],
     ["grok-4.7", { input: 2, cache_read: 0.5, output: 6 }],

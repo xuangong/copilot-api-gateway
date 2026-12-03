@@ -113,7 +113,7 @@ test("the public catalog contains the audited baseline and individually verified
     "GPT-5.5", "GPT-5.6 Luna", "GPT-5.6 Sol", "GPT-5.6 Terra",
     "GPT-6 Astra", "GPT-6 Luna", "GPT-6 Sol", "GPT-6.1 Sol", "GPT-6.1 Terra", "GPT-6.2 Astra", "GPT-6.2 Sol", "GPT Image 2.5 Flare",
     "Gemini 3.5 Flash", "Gemini 3.6 Flash", "Gemini 3.7 Flash", "Gemini 3.8 Flash", "Gemini 4 Argon",
-    "Gemini 4 Carbon", "Gemini 4 Hydrogen", "MAI Code 2", "MAI Code 2 Flash",
+    "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 4 Neon", "MAI Code 2", "MAI Code 2 Flash",
     "Grok 4.5", "Grok 4.6", "Grok 4.7",
     "Kimi K2.7 Code", "Kimi K3", "MAI-Code-1.1-Flash",
   ].sort())
@@ -380,8 +380,8 @@ test("Haiku 5.5 bills its default band and displays the >100K long-context band"
   expect(pricingForCopilotModelKey("claude-haiku-5")).toBeNull()
 })
 
-test("Gemini 4 Argon uses its promotional rate without a cache-write column", () => {
-  const pricing = { input: 2, input_cache_read: 0.1, output: 10 }
+test("Gemini 4 Argon uses its standard rate without a cache-write column", () => {
+  const pricing = { input: 4, input_cache_read: 0.2, output: 20 }
   expect(catalogRow("Gemini 4 Argon").tiers).toEqual([{ label: "Default", pricing }])
   expect(pricingForCopilotModelKey("gemini-4-argon")).toEqual(pricing)
   expect(pricingForCopilotModelKey("gemini-4-argon-preview")).toBeNull()
@@ -443,11 +443,16 @@ test("Claude Fable 5.2 resolves in dot and dash form without disturbing Fable 5 
   expect(pricingForCopilotPublicModelId("claude-fable-5.22")).toBeNull()
 })
 
-test("Gemini 4 Carbon records the promotional rate (standard 4 / 0.2 / 20 from 2026-12-01)", () => {
-  expect(pricingForCopilotModelKey("gemini-4-carbon")).toEqual({ input: 2, input_cache_read: 0.1, output: 10 })
+test("Gemini 4 Carbon uses its standard rate", () => {
+  expect(pricingForCopilotModelKey("gemini-4-carbon")).toEqual({ input: 4, input_cache_read: 0.2, output: 20 })
   expect(pricingForCopilotModelKey("gemini-4-carbon-preview")).toBeNull()
 })
 
 test("Gemini 4 Hydrogen is priced", () => {
   expect(pricingForCopilotModelKey("gemini-4-hydrogen")).toEqual({ input: 1.5, input_cache_read: 0.075, output: 7.5 })
+})
+
+test("Gemini 4 Neon is priced", () => {
+  expect(pricingForCopilotModelKey("gemini-4-neon")).toEqual({ input: 3, input_cache_read: 0.15, output: 15 })
+  expect(pricingForCopilotModelKey("gemini-4-neon-preview")).toBeNull()
 })

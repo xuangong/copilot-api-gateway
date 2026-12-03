@@ -74,9 +74,9 @@ const COPILOT_MODEL_PRICING: readonly PricingRule[] = [
   ["gemini-3-flash-preview", { input: 0.5, cache_read: 0.05, output: 3 }],
   ["gemini-3.1-pro-preview", { input: 2, cache_read: 0.2, output: 12 }],
   ["gemini-3.5-flash", { input: 1.5, cache_read: 0.15, output: 9 }],
-  // Promotional rates: 3.x Flash until 2026-12-31, 4 Argon until 2026-12-01.
+  // Promotional rates: 3.x Flash until 2026-12-31.
   [/^gemini-3[.][678]-flash$/, { input: 0.75, cache_read: 0.075, output: 3.75 }],
-  ["gemini-4-argon", { input: 2, cache_read: 0.1, output: 10 }],
+  ["gemini-4-argon", { input: 4, cache_read: 0.2, output: 20 }],
   [/^grok-code-fast/, { input: 0.2, output: 1.5 }],
   [/^grok-4[.][567]$/, { input: 2, cache_read: 0.5, output: 6 }],
   ["mai-code-1.1-flash", { input: 0.2, cache_read: 0.02, output: 1.2 }],

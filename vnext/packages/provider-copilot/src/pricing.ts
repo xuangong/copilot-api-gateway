@@ -340,22 +340,18 @@ export const COPILOT_MODEL_PRICING: readonly CopilotModelPricing[] = [
     tiers: only(GEMINI_FLASH_PROMO),
   },
   { displayName: "Gemini 3.8 Flash", match: "gemini-3.8-flash", tiers: only(GEMINI_FLASH_PROMO) },
-  // Verified against COPILOT_PRICING_SOURCE on 2026-10-20. Promotional rate
-  // valid until 2026-12-01; the standard rate is undisclosed. The upstream id
-  // is inferred from the Gemini naming above and has not been seen in /models.
+  // Standard rates verified against COPILOT_PRICING_SOURCE on 2026-12-03, after
+  // the promotion ended 2026-12-01. Upstream ids are inferred from the Gemini
+  // naming above and have not been seen in /models.
   {
     displayName: "Gemini 4 Argon",
     match: "gemini-4-argon",
-    tiers: only({ input: 2, input_cache_read: 0.1, output: 10 }),
+    tiers: only({ input: 4, input_cache_read: 0.2, output: 20 }),
   },
-  // Verified against COPILOT_PRICING_SOURCE on 2026-11-18. Promotional rate
-  // valid until 2026-12-01. TODO(2026-12-01): switch to the standard rate GitHub
-  // lists from that date: input 4, cache read 0.2, output 20. The upstream id is
-  // inferred from the Gemini naming above and has not been seen in /models.
   {
     displayName: "Gemini 4 Carbon",
     match: "gemini-4-carbon",
-    tiers: only({ input: 2, input_cache_read: 0.1, output: 10 }),
+    tiers: only({ input: 4, input_cache_read: 0.2, output: 20 }),
   },
   // Verified against COPILOT_PRICING_SOURCE on 2026-11-18. Upstream id inferred
   // from the Gemini naming above; not yet seen in /models.
@@ -363,6 +359,13 @@ export const COPILOT_MODEL_PRICING: readonly CopilotModelPricing[] = [
     displayName: "Gemini 4 Hydrogen",
     match: "gemini-4-hydrogen",
     tiers: only({ input: 1.5, input_cache_read: 0.075, output: 7.5 }),
+  },
+  // Verified against COPILOT_PRICING_SOURCE on 2026-12-03. Upstream id inferred
+  // from the Gemini naming above; not yet seen in /models.
+  {
+    displayName: "Gemini 4 Neon",
+    match: "gemini-4-neon",
+    tiers: only({ input: 3, input_cache_read: 0.15, output: 15 }),
   },
 
   // ── xAI ──────────────────────────────────────────────────────────────────
