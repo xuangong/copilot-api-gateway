@@ -1,5 +1,5 @@
-import type { ApiKeyGroupId, UserId } from "../branded-ids.ts"
-import type { ApiKeyGroup, ApiKeyGroupRepo } from "../types.ts"
+import type { ApiKeyGroupId, ApiKeyId, UserId } from "../branded-ids.ts"
+import type { ApiKeyGroup, ApiKeyGroupMembership, ApiKeyGroupRepo } from "../types.ts"
 import type { SqlExecutor } from "./executor.ts"
 
 interface GroupRow { id: string; user_id: string; name: string; sort_order: number; created_at: string; updated_at: string }
@@ -43,5 +43,36 @@ export class SharedApiKeyGroupRepo implements ApiKeyGroupRepo {
       [name, new Date().toISOString(), id, userId, userId, id, name])
     if (row) return toGroup(row)
     return (await this.find(userId, id)) ? "name_taken" : "not_found"
+  }
+
+  async listMembers(userId: UserId): Promise<ApiKeyGroupMembership[]> {
+    const rows = await this.x.all<{ key_id: string; group_id: string }>(
+      "SELECT key_id, group_id FROM api_key_group_members WHERE user_id = ? ORDER BY key_id", [userId])
+    return rows.map(row => ({ keyId: row.key_id as ApiKeyId, groupId: row.group_id as ApiKeyGroupId }))
+  }
+
+  async setMembership(userId: UserId, keyId: ApiKeyId, groupId: ApiKeyGroupId | null): Promise<boolean> {
+    if (groupId === null) {
+      await this.x.run("DELETE FROM api_key_group_members WHERE user_id = ? AND key_id = ?", [userId, keyId])
+      return true
+    }
+    // Selecting from the user's own groups makes the ownership check and the write one statement.
+    const { changes } = await this.x.run(
+      `INSERT INTO api_key_group_members (user_id, key_id, group_id)
+       SELECT ?, ?, id FROM api_key_groups WHERE id = ? AND user_id = ?
+       ON CONFLICT (user_id, key_id) DO UPDATE SET group_id = excluded.group_id`,
+      [userId, keyId, groupId, userId])
+    return changes > 0
+  }
+
+  async delete(userId: UserId, id: ApiKeyGroupId, visibleKeyIds: ReadonlySet<ApiKeyId> | "all"): Promise<"deleted" | "not_found" | "not_empty"> {
+    const visible = visibleKeyIds === "all" ? "m.key_id IN (SELECT id FROM api_keys)" : "m.key_id IN (SELECT value FROM json_each(?))"
+    const visibleBinds = visibleKeyIds === "all" ? [] : [JSON.stringify([...visibleKeyIds])]
+    const { changes } = await this.x.run(
+      `DELETE FROM api_key_groups WHERE id = ? AND user_id = ? AND NOT EXISTS (
+         SELECT 1 FROM api_key_group_members m WHERE m.group_id = ? AND m.user_id = ? AND ${visible})`,
+      [id, userId, id, userId, ...visibleBinds])
+    if (changes > 0) return "deleted"
+    return (await this.find(userId, id)) ? "not_empty" : "not_found"
   }
 }

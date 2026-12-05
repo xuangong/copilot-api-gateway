@@ -230,6 +230,14 @@ export interface ApiKeyGroupRepo {
   /** Appends after the user's last group. The name check and the insert are one statement. */
   create(userId: UserId, name: string): Promise<ApiKeyGroup | "name_taken">
   rename(userId: UserId, id: ApiKeyGroupId, name: string): Promise<ApiKeyGroup | "not_found" | "name_taken">
+  listMembers(userId: UserId): Promise<ApiKeyGroupMembership[]>
+  /** Puts the key in one of the user's own groups (false if the group is not theirs); null removes it from its group. */
+  setMembership(userId: UserId, keyId: ApiKeyId, groupId: ApiKeyGroupId | null): Promise<boolean>
+  /**
+   * Deletes the group only when it holds none of `visibleKeyIds` (`"all"`: any existing key). Leftover rows of keys the
+   * user can no longer see go with it (trigger). The check and the delete are one statement.
+   */
+  delete(userId: UserId, id: ApiKeyGroupId, visibleKeyIds: ReadonlySet<ApiKeyId> | "all"): Promise<"deleted" | "not_found" | "not_empty">
 }
 
 export interface GitHubRepo {
