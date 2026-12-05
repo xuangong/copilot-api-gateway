@@ -1,5 +1,5 @@
-import { useId, useState } from "react"
-import { Check, Copy, Trash2 } from "lucide-react"
+import { Fragment, useId, useState } from "react"
+import { Check, Copy, FolderInput, FolderPlus, Trash2 } from "lucide-react"
 import type { ApiKeyDetail } from "../../api/keys"
 import type { ProtectionPause } from "../../api/protection"
 import { summarizeReason } from "../../components/protection-banner-model"
@@ -7,10 +7,12 @@ import { useT } from "../../state/i18n"
 import { Badge } from "../../ui/badge"
 import { Button } from "../../ui/button"
 import { cn } from "../../ui/cn"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu"
 import { Td } from "../../ui/table"
 import { timeAgo } from "../../state/time-ago"
 import { formatUntil } from "../telemetry/telemetry-format"
 import { copyToClipboard, fullDateTime, truncateKey } from "./helpers"
+import type { MoveMenuEntry } from "./key-grouping"
 
 interface Props {
   row: ApiKeyDetail
@@ -26,9 +28,11 @@ interface Props {
   onResume?: () => void
   /** The Resume request is in flight. */
   resuming?: boolean
+  /** The viewer's "Move to group…" menu; absent when grouping is off (legacy sessions). */
+  groupMenu?: { entries: MoveMenuEntry[]; onPick: (entry: MoveMenuEntry) => void }
 }
 
-export function KeyRow({ row, selected, canManage, busy, onSelect, onDelete, onRequests, pause, onResume, resuming = false }: Props) {
+export function KeyRow({ row, selected, canManage, busy, onSelect, onDelete, onRequests, pause, onResume, resuming = false, groupMenu }: Props) {
   const [copied, setCopied] = useState(false)
   const t = useT()
   const pauseNoteId = useId()
@@ -122,6 +126,45 @@ export function KeyRow({ row, selected, canManage, busy, onSelect, onDelete, onR
       </Td>
       <Td className="text-right">
         <div className="flex items-center justify-end gap-1">
+          {groupMenu ? (
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="icon-sm" onClick={(event) => event.stopPropagation()} title={t("dash.keyGroupMoveTo")} aria-label={t("dash.keyGroupMoveTo")}>
+                  <FolderInput aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              {/* The content is portalled, but React events still bubble to the row: stop them so a pick does not also select the key. */}
+              <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+                {groupMenu.entries.map((entry) => {
+                  if (entry.kind === "group") {
+                    return (
+                      <DropdownMenuItem key={entry.id} disabled={entry.current} onSelect={() => groupMenu.onPick(entry)}>
+                        {entry.current ? <Check aria-hidden="true" /> : <span aria-hidden="true" className="size-4" />}
+                        <span className="truncate">{entry.name}</span>
+                      </DropdownMenuItem>
+                    )
+                  }
+                  if (entry.kind === "new") {
+                    return (
+                      <Fragment key="new">
+                        {groupMenu.entries.length > 1 ? <DropdownMenuSeparator /> : null}
+                        <DropdownMenuItem onSelect={() => groupMenu.onPick(entry)}>
+                          <FolderPlus aria-hidden="true" />
+                          {t("dash.keyGroupNewEllipsis")}
+                        </DropdownMenuItem>
+                      </Fragment>
+                    )
+                  }
+                  return (
+                    <DropdownMenuItem key="remove" onSelect={() => groupMenu.onPick(entry)}>
+                      <span aria-hidden="true" className="size-4" />
+                      {t("dash.keyGroupRemoveFrom")}
+                    </DropdownMenuItem>
+                  )
+                })}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
           {onRequests ? (
             <Button
               variant="ghost"
