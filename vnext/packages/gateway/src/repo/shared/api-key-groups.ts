@@ -75,4 +75,14 @@ export class SharedApiKeyGroupRepo implements ApiKeyGroupRepo {
     if (changes > 0) return "deleted"
     return (await this.find(userId, id)) ? "not_empty" : "not_found"
   }
+
+  async reorder(userId: UserId, ids: readonly ApiKeyGroupId[]): Promise<void> {
+    const list = JSON.stringify(ids)
+    // One statement: a concurrent reader never sees a half-renumbered order.
+    await this.x.run(
+      `UPDATE api_key_groups
+       SET sort_order = (SELECT CAST(j.key AS INTEGER) FROM json_each(?) j WHERE j.value = api_key_groups.id), updated_at = ?
+       WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))`,
+      [list, new Date().toISOString(), userId, list])
+  }
 }

@@ -238,6 +238,8 @@ export interface ApiKeyGroupRepo {
    * user can no longer see go with it (trigger). The check and the delete are one statement.
    */
   delete(userId: UserId, id: ApiKeyGroupId, visibleKeyIds: ReadonlySet<ApiKeyId> | "all"): Promise<"deleted" | "not_found" | "not_empty">
+  /** Sets sort_order to each id's index. The control plane passes exactly the user's group ids; ids of other users are ignored. */
+  reorder(userId: UserId, ids: readonly ApiKeyGroupId[]): Promise<void>
 }
 
 export interface GitHubRepo {
