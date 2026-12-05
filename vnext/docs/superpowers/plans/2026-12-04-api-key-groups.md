@@ -1093,6 +1093,8 @@ Co-Authored-By: Claude <noreply@anthropic.com>"
 **Files:**
 - Modify: `vnext/packages/gateway/src/shared/edge/ui-pages/i18n.ts` (en block: after `"dash.deleteKey": "Delete key",` around line 1132; zh block: after `"dash.deleteKey": "删除密钥",` around line 2949)
 
+The dictionary sits inside a template literal in `renderI18nScript()`, so a literal `"` inside an English string must be written `\\\"` (as `dash.confirmDeleteKey` does); a plain `\"` breaks the page script. (Plan fixed during execution.)
+
 These go in before the components because the component tests read real English text through `installDictionary("en")`. Existing keys are reused where they fit: `dash.delete`, `dash.cancel`, `dash.save`.
 
 - [ ] **Step 1: Add the English keys**
@@ -1109,7 +1111,7 @@ After `"dash.deleteKey": "Delete key",` in the **en** block:
       "dash.keyGroupRename": "Rename group",
       "dash.keyGroupDelete": "Delete group",
       "dash.keyGroupDeleteBlocked": "Move this group's keys out before deleting it",
-      "dash.keyGroupConfirmDelete": "Delete group \"{name}\"?",
+      "dash.keyGroupConfirmDelete": "Delete group \\\"{name}\\\"?",
       "dash.keyGroupConfirmDeleteDesc": "The group is empty. No key is changed.",
       "dash.keyGroupMoveUp": "Move group up",
       "dash.keyGroupMoveDown": "Move group down",
