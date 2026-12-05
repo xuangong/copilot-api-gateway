@@ -36,6 +36,7 @@ import { syncManagementRouter } from './sync/routes.ts'
 import { telemetryManagementRouter } from './telemetry/routes.ts'
 import { protectionRouter, upstreamProtectionRouter } from './protection/routes.ts'
 import { upstreamGroupsRouter, upstreamQuotaRouter } from './quota-balance/routes.ts'
+import { apiKeyGroupsRouter } from './api-key-groups/routes.ts'
 
 export const controlPlane = new Hono<{ Bindings: Env }>()
 
@@ -49,6 +50,7 @@ controlPlane.route('/api/upstreams', upstreamsRouter)
 controlPlane.route('/api/protection', protectionRouter)
 controlPlane.route('/api/upstreams', upstreamProtectionRouter)
 controlPlane.route('/api/upstream-groups', upstreamGroupsRouter)
+controlPlane.route('/api/key-groups', apiKeyGroupsRouter)
 controlPlane.route('/api/upstreams', upstreamQuotaRouter)
 controlPlane.route('/api', upstreamMiscRouter)
 controlPlane.route('/api/keys', apiKeysRouter)
