@@ -1,4 +1,4 @@
-import { Hono, type MiddlewareHandler } from "hono"
+import { Hono, type Context, type MiddlewareHandler } from "hono"
 import { z } from "zod"
 import type { Env } from "../../app.ts"
 import { getRepo } from "../../repo/index.ts"
@@ -18,7 +18,7 @@ const notFound = () => fail(404, "not_found")
 
 const groupId = z.string().regex(/^kg_[0-9a-f]{32}$/).transform(value => value as ApiKeyGroupId)
 const keyId = z.string().min(1).max(200).transform(value => value as ApiKeyId)
-const nameBody = z.object({ name: z.string() })
+const nameBody = z.object({ name: z.string().max(1024) })
 const orderBody = z.object({ ids: z.array(z.string()).max(1000) })
 const memberBody = z.object({ group_id: z.string().nullable() })
 
@@ -30,7 +30,7 @@ export function cleanGroupName(raw: string): string | null {
 }
 
 const toDto = (group: ApiKeyGroup) => ({ id: group.id, name: group.name, sort_order: group.sortOrder })
-const readJson = (c: { req: { json: () => Promise<unknown> } }) => c.req.json().catch(() => null)
+const readJson = (c: Context<RouterEnv>): Promise<unknown> => c.req.json().catch(() => null)
 
 /** The keys `GET /api/keys` lists for this viewer: every key for an admin, owned and assigned ones for a user. */
 async function visibleKeys(viewer: Viewer): Promise<ReadonlySet<ApiKeyId> | "all"> {
@@ -45,7 +45,7 @@ async function canSeeKey(viewer: Viewer, id: ApiKeyId): Promise<boolean> {
 /** Grouping belongs to a person: a signed-in admin or user. API-key-only sessions have no userId and get 403. */
 const requireUser: MiddlewareHandler<RouterEnv> = async (c, next) => {
   const auth = c.get("auth")
-  if (!auth?.userId || !(auth.isAdmin === true || auth.isUser === true)) return fail(403, "user_required")
+  if (!auth?.userId || auth.apiKeyId || auth.authKind === "apiKey" || !(auth.isAdmin === true || auth.isUser === true)) return fail(403, "user_required")
   c.set("viewer", { userId: auth.userId, isAdmin: auth.isAdmin === true })
   await next()
 }

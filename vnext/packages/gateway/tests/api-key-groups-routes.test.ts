@@ -33,7 +33,8 @@ async function newGroup(auth: FullAuthCtx, name: string): Promise<string> {
 const errorCode = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code
 
 test("every route answers 403 without a signed-in user", async () => {
-  const anonymous: FullAuthCtx[] = [{}, { authKind: "apiKey", apiKeyId: "k1" as ApiKeyId }, { authKind: "session", isAdmin: true }]
+  const anonymous: FullAuthCtx[] = [{}, { authKind: "apiKey", apiKeyId: "k1" as ApiKeyId }, { authKind: "session", isAdmin: true },
+    { authKind: "apiKey", apiKeyId: "k1" as ApiKeyId, userId: ALICE, isUser: true }]
   const routes: Array<[string, string, unknown?]> = [
     ["GET", "/"], ["POST", "/", { name: "x" }], ["PATCH", `/${MISSING_GROUP}`, { name: "x" }], ["DELETE", `/${MISSING_GROUP}`],
     ["PUT", "/order", { ids: [] }], ["PUT", "/members/k1", { group_id: null }],
@@ -50,6 +51,7 @@ test("every route answers 403 without a signed-in user", async () => {
 test("the control plane mounts the router at /api/key-groups", async () => {
   const res = await controlPlane.request("/api/key-groups")
   expect(res.status).toBe(403)
+  expect(await errorCode(res)).toBe("user_required")
 })
 
 test("create, list and rename a group", async () => {
