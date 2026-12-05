@@ -140,7 +140,13 @@ test("reorder renumbers the user's groups in the given order and never touches a
   const bobs = await group(BOB, "Bob's")
   await repo.apiKeyGroups.reorder(ALICE, [c.id, a.id, b.id])
   expect((await repo.apiKeyGroups.listByUser(ALICE)).map(g => [g.name, g.sortOrder])).toEqual([["C", 0], ["A", 1], ["B", 2]])
-  await repo.apiKeyGroups.reorder(ALICE, [bobs.id])
+  await repo.apiKeyGroups.reorder(ALICE, [a.id, bobs.id])
   expect((await repo.apiKeyGroups.listByUser(BOB)).map(g => g.sortOrder)).toEqual([0])
   expect((await group(ALICE, "D")).sortOrder).toBe(3)
+})
+
+test("delete with \"all\" ignores membership rows of keys that no longer exist", async () => {
+  const g = await group(ALICE, "Ghosts")
+  await repo.apiKeyGroups.setMembership(ALICE, "missing" as ApiKeyId, g.id)
+  expect(await repo.apiKeyGroups.delete(ALICE, g.id, "all")).toBe("deleted")
 })

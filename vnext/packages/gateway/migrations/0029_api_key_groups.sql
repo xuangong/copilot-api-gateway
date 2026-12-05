@@ -1,7 +1,7 @@
 -- 0029_api_key_groups.sql
 -- Per-user API key groups for the Keys tab. Purely a view preference: nothing in routing, quotas or auth reads these tables.
 
--- One row per group. Names are unique per user without regard to case; the control plane enforces it.
+-- One row per group. Names are unique per user without regard to case; the repo enforces it in the insert/update statement.
 CREATE TABLE api_key_groups (
   id TEXT PRIMARY KEY CHECK (length(id) = 35 AND id GLOB 'kg_*'),
   user_id TEXT NOT NULL,
