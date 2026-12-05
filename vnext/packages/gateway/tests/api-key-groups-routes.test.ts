@@ -95,3 +95,45 @@ test("an admin groups with their own groups, separate from users'", async () => 
   await newGroup(asUser(ALICE), "Work")
   expect(await (await call(asAdmin("u_admin" as UserId), "GET", "/")).json()).toEqual({ groups: [], memberships: {} })
 })
+
+test("DELETE on a group that still holds a key is 409 group_not_empty and changes nothing", async () => {
+  const key = await createApiKey("k", ALICE)
+  const id = await newGroup(asUser(ALICE), "Work")
+  await repo.apiKeyGroups.setMembership(ALICE, key.id, id as ApiKeyGroupId)
+  const res = await call(asUser(ALICE), "DELETE", `/${id}`)
+  expect(res.status).toBe(409)
+  expect(await errorCode(res)).toBe("group_not_empty")
+  expect(await (await call(asUser(ALICE), "GET", "/")).json()).toEqual({ groups: [{ id, name: "Work", sort_order: 0 }], memberships: { [key.id]: id } })
+})
+
+test("DELETE removes an empty group; a foreign or unknown one is 404", async () => {
+  const id = await newGroup(asUser(ALICE), "Work")
+  expect((await call(asUser(BOB), "DELETE", `/${id}`)).status).toBe(404)
+  expect((await call(asUser(ALICE), "DELETE", `/${MISSING_GROUP}`)).status).toBe(404)
+  const res = await call(asUser(ALICE), "DELETE", `/${id}`)
+  expect(res.status).toBe(204)
+  expect(await repo.apiKeyGroups.listByUser(ALICE)).toEqual([])
+})
+
+test("an admin cannot delete a group holding any existing key", async () => {
+  const admin = "u_admin" as UserId
+  const key = await createApiKey("k", ALICE)
+  const id = await newGroup(asAdmin(admin), "Ops")
+  await repo.apiKeyGroups.setMembership(admin, key.id, id as ApiKeyGroupId)
+  expect((await call(asAdmin(admin), "DELETE", `/${id}`)).status).toBe(409)
+})
+
+test("PUT /order takes exactly the user's group ids", async () => {
+  const a = await newGroup(asUser(ALICE), "A")
+  const b = await newGroup(asUser(ALICE), "B")
+  const bobs = await newGroup(asUser(BOB), "Bob's")
+  for (const ids of [[a], [a, a], [a, bobs], [a, b, bobs], [a, "nope"]]) {
+    const res = await call(asUser(ALICE), "PUT", "/order", { ids })
+    expect(`${JSON.stringify(ids)} ${res.status}`).toBe(`${JSON.stringify(ids)} 400`)
+    expect(await errorCode(res)).toBe("invalid_order")
+  }
+  expect((await call(asUser(ALICE), "PUT", "/order", { ids: "a" })).status).toBe(400)
+  const res = await call(asUser(ALICE), "PUT", "/order", { ids: [b, a] })
+  expect(res.status).toBe(204)
+  expect(((await (await call(asUser(ALICE), "GET", "/")).json()) as { groups: { name: string }[] }).groups.map(g => g.name)).toEqual(["B", "A"])
+})

@@ -88,3 +88,24 @@ apiKeyGroupsRouter.patch("/:id", async (c) => {
   if (result === "name_taken") return fail(409, "name_taken")
   return c.json({ group: toDto(result) }, 200, NO_STORE)
 })
+
+apiKeyGroupsRouter.delete("/:id", async (c) => {
+  const id = groupId.safeParse(c.req.param("id"))
+  if (!id.success) return notFound()
+  const viewer = c.get("viewer")
+  const result = await getRepo().apiKeyGroups.delete(viewer.userId, id.data, await visibleKeys(viewer))
+  if (result === "not_found") return notFound()
+  if (result === "not_empty") return fail(409, "group_not_empty")
+  return c.body(null, 204, NO_STORE)
+})
+
+apiKeyGroupsRouter.put("/order", async (c) => {
+  const parsed = orderBody.safeParse(await readJson(c))
+  if (!parsed.success) return fail(400, "invalid_body")
+  const userId = c.get("viewer").userId
+  const own = (await getRepo().apiKeyGroups.listByUser(userId)).map(group => group.id)
+  const ordered = parsed.data.ids.flatMap(raw => own.filter(id => id === raw))
+  if (parsed.data.ids.length !== own.length || ordered.length !== own.length || new Set(ordered).size !== own.length) return fail(400, "invalid_order")
+  await getRepo().apiKeyGroups.reorder(userId, ordered)
+  return c.body(null, 204, NO_STORE)
+})
