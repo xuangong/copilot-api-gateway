@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 /** Group id → collapsed. Only `true` entries are kept; a missing id is expanded. */
 export type CollapsedGroups = Readonly<Record<string, boolean>>
@@ -52,17 +52,45 @@ function browserStorage(): KeyValueStorage | null {
   }
 }
 
+/** A collapse map that belongs to one user, so one user's map is never shown or saved for another. */
+export interface UserCollapseState {
+  readonly userId: string | null
+  readonly map: CollapsedGroups
+}
+
+/** The state for `userId`: the given state if it already belongs to that user, otherwise that user's saved map. */
+export function stateForUser(state: UserCollapseState, userId: string | null, storage: KeyValueStorage | null): UserCollapseState {
+  if (state.userId === userId) return state
+  return { userId, map: userId === null ? {} : readCollapsed(storage, userId) }
+}
+
+/** Toggles one group on the latest state of `userId`, switching to that user's saved map first if the state is stale. */
+export function toggleForUser(state: UserCollapseState, userId: string | null, id: string, storage: KeyValueStorage | null): UserCollapseState {
+  const base = stateForUser(state, userId, storage)
+  return base.userId === null ? base : { userId: base.userId, map: toggleCollapsed(base.map, id) }
+}
+
 /** Collapse state of the signed-in user's key groups, kept in localStorage under `vnext.keyGroups.collapsed.<userId>`. */
 export function useCollapsedKeyGroups(userId: string | null, groupIds: readonly string[]): [CollapsedGroups, (id: string) => void] {
-  const [collapsed, setCollapsed] = useState<CollapsedGroups>({})
+  const [state, setState] = useState<UserCollapseState>(() => stateForUser({ userId: null, map: {} }, userId, browserStorage()))
+  // Adjust state during render when the user changed, so no render pairs one user's map with another user.
+  const current = stateForUser(state, userId, browserStorage())
+  if (current !== state) setState(current)
+
+  const latest = useRef(current)
+  const latestGroupIds = useRef(groupIds)
   useEffect(() => {
-    setCollapsed(userId === null ? {} : readCollapsed(browserStorage(), userId))
-  }, [userId])
+    latest.current = current
+    latestGroupIds.current = groupIds
+  }, [current, groupIds])
+
   const toggle = useCallback((id: string) => {
-    if (userId === null) return
-    const next = toggleCollapsed(collapsed, id)
-    setCollapsed(next)
-    writeCollapsed(browserStorage(), userId, next, groupIds)
-  }, [collapsed, groupIds, userId])
-  return [collapsed, toggle]
+    const storage = browserStorage()
+    const next = toggleForUser(latest.current, userId, id, storage)
+    if (next.userId === null) return
+    latest.current = next
+    setState(next)
+    writeCollapsed(storage, next.userId, next.map, latestGroupIds.current)
+  }, [userId])
+  return [current.map, toggle]
 }
