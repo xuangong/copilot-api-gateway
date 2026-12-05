@@ -48,6 +48,25 @@ export function DropdownMenuCheckboxItem({ className, children, ...props }: Comp
   )
 }
 
+export const DropdownMenuRadioGroup = Menu.RadioGroup
+
+export function DropdownMenuRadioItem({ className, children, ...props }: ComponentProps<typeof Menu.RadioItem>) {
+  return (
+    <Menu.RadioItem
+      className={cn(
+        "relative flex cursor-pointer select-none items-center gap-2 rounded-md py-1.5 pl-7 pr-2 text-body text-fg-muted outline-none data-[highlighted]:bg-muted data-[highlighted]:text-fg data-[state=checked]:text-fg data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+        className,
+      )}
+      {...props}
+    >
+      <Menu.ItemIndicator className="absolute left-2 inline-flex">
+        <Check className="size-3.5" aria-hidden="true" />
+      </Menu.ItemIndicator>
+      {children}
+    </Menu.RadioItem>
+  )
+}
+
 export function DropdownMenuLabel({ className, ...props }: ComponentProps<typeof Menu.Label>) {
   return <Menu.Label className={cn("px-2 py-1.5", className)} {...props} />
 }

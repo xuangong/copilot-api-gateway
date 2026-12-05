@@ -7,7 +7,7 @@ import { useT } from "../../state/i18n"
 import { Badge } from "../../ui/badge"
 import { Button } from "../../ui/button"
 import { cn } from "../../ui/cn"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu"
 import { Td } from "../../ui/table"
 import { timeAgo } from "../../state/time-ago"
 import { formatUntil } from "../telemetry/telemetry-format"
@@ -56,6 +56,7 @@ export function KeyRow({ row, selected, canManage, busy, onSelect, onDelete, onR
       : t("dash.protKeyPausedTip", { summary: summarizeReason(pause.reason, t), upstream: pause.upstreamName })
     : ""
   const assigneeCount = row.assignees?.length ?? 0
+  const groupEntries = (groupMenu?.entries ?? []).flatMap((entry) => (entry.kind === "group" ? [entry] : []))
 
   return (
     <tr
@@ -134,20 +135,22 @@ export function KeyRow({ row, selected, canManage, busy, onSelect, onDelete, onR
                 </Button>
               </DropdownMenuTrigger>
               {/* The content is portalled, but React events still bubble to the row: stop them so a pick does not also select the key. */}
-              <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+              <DropdownMenuContent align="end" className="max-w-72" onClick={(event) => event.stopPropagation()}>
+                {groupEntries.length > 0 ? (
+                  <DropdownMenuRadioGroup value={groupEntries.find((entry) => entry.current)?.id ?? ""}>
+                    {groupEntries.map((entry) => (
+                      <DropdownMenuRadioItem key={entry.id} value={entry.id} onSelect={() => { if (!entry.current) groupMenu.onPick(entry) }}>
+                        <span className="min-w-0 truncate">{entry.name}</span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                ) : null}
                 {groupMenu.entries.map((entry) => {
-                  if (entry.kind === "group") {
-                    return (
-                      <DropdownMenuItem key={entry.id} disabled={entry.current} onSelect={() => groupMenu.onPick(entry)}>
-                        {entry.current ? <Check aria-hidden="true" /> : <span aria-hidden="true" className="size-4" />}
-                        <span className="truncate">{entry.name}</span>
-                      </DropdownMenuItem>
-                    )
-                  }
+                  if (entry.kind === "group") return null
                   if (entry.kind === "new") {
                     return (
                       <Fragment key="new">
-                        {groupMenu.entries.length > 1 ? <DropdownMenuSeparator /> : null}
+                        {groupEntries.length > 0 ? <DropdownMenuSeparator /> : null}
                         <DropdownMenuItem onSelect={() => groupMenu.onPick(entry)}>
                           <FolderPlus aria-hidden="true" />
                           {t("dash.keyGroupNewEllipsis")}
@@ -155,12 +158,19 @@ export function KeyRow({ row, selected, canManage, busy, onSelect, onDelete, onR
                       </Fragment>
                     )
                   }
-                  return (
-                    <DropdownMenuItem key="remove" onSelect={() => groupMenu.onPick(entry)}>
-                      <span aria-hidden="true" className="size-4" />
-                      {t("dash.keyGroupRemoveFrom")}
-                    </DropdownMenuItem>
-                  )
+                  if (entry.kind === "remove") {
+                    return (
+                      <Fragment key="remove">
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem onSelect={() => groupMenu.onPick(entry)}>
+                          <span aria-hidden="true" className="size-4" />
+                          {t("dash.keyGroupRemoveFrom")}
+                        </DropdownMenuItem>
+                      </Fragment>
+                    )
+                  }
+                  const unhandled: never = entry
+                  return unhandled
                 })}
               </DropdownMenuContent>
             </DropdownMenu>
