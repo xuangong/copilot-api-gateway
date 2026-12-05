@@ -14,6 +14,9 @@ export function lokiModelEndpoints(value: unknown): ModelEndpoints {
   for (const endpoint of Object.keys(LOKI_PATHS) as LokiEndpoint[]) {
     if (advertised.includes(LOKI_PATHS[endpoint])) result[endpoint] = {}
   }
+  // Loki has no count_tokens route; the provider answers it locally from the
+  // Messages estimate, so a Messages model can always be counted.
+  if (result.messages) result.messages_count_tokens = {}
   return result
 }
 
@@ -34,7 +37,7 @@ export function normalizeLokiModels(value: unknown) {
       vendor: typeof model.publisher === "string" ? model.publisher : "Loki", version: model.id,
       model_picker_enabled: true, preview: false,
       billing: normalizeLokiBilling(model.billing),
-      supported_endpoints: (Object.keys(endpoints) as LokiEndpoint[]).map(endpoint => LOKI_PATHS[endpoint]),
+      supported_endpoints: (Object.keys(LOKI_PATHS) as LokiEndpoint[]).filter(endpoint => Object.hasOwn(endpoints, endpoint)).map(endpoint => LOKI_PATHS[endpoint]),
       capabilities: { family: "loki", object: "model_capabilities", supports: {}, tokenizer: "unknown", type: "text", limits: {
         max_context_window_tokens: validLimit(limits.max_context_window_tokens),
         max_output_tokens: validLimit(limits.max_output_tokens),

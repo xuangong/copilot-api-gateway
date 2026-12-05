@@ -5,6 +5,7 @@ import { LokiProvider } from "../provider"
 import { lokiContextWindow, lokiModelEndpoints, normalizeLokiModels } from "../models"
 import type { LokiState } from "../state"
 import { normalizeLokiConfig } from "../config"
+import { estimateMessagesInputTokens } from "../token-estimate"
 
 const catalog = { data: [
   { id: "messages-model", supported_endpoints: ["/v1/messages"], display_name: "Messages model" },
@@ -114,12 +115,36 @@ test("a name Loki keeps leaving out is dropped after a day, and one that returns
   expect(back.data.find(model => model.id === "messages-model")).not.toHaveProperty("_loki_missing_since")
 })
 
-test("catalog advertises only explicit Loki endpoints", () => {
+test("catalog advertises only explicit Loki endpoints, plus local token counting for Messages models", () => {
   const models = normalizeLokiModels(catalog)
   expect(models.data.map(model => model.id)).toEqual(["messages-model", "responses-model"])
-  expect(lokiModelEndpoints(models.data[0])).toEqual({ messages: {} })
+  expect(lokiModelEndpoints(models.data[0])).toEqual({ messages: {}, messages_count_tokens: {} })
   expect(lokiModelEndpoints(models.data[1])).toEqual({ responses: {} })
   expect(lokiModelEndpoints({ id: "gpt-guess" })).toEqual({})
+  // The stored and published path list stays what Loki itself serves.
+  expect(models.data[0]?.supported_endpoints).toEqual(["/v1/messages"])
+  expect(normalizeLokiModels(models).data[0]?.supported_endpoints).toEqual(["/v1/messages"])
+})
+
+test("count_tokens is answered locally with the Messages estimate and never reaches Loki", async () => {
+  const { row, state } = fixture()
+  let calls = 0
+  // An expired credential proves no egress is attempted.
+  const original = state.credential
+  if (!original) throw new Error("fixture credential missing")
+  const expired = { ...row, state: { ...state, credential: { ...original, expiresAt: Date.now() - 1 } } }
+  const provider = new LokiProvider(expired, async () => expired, async () => { calls++; return Response.json({}) })
+  provider.setModelCatalog(normalizeLokiModels(catalog))
+  const payload = { model: "messages-model", system: "You are terse.", messages: [{ role: "user", content: "hello world, count me" }] }
+  const result = await provider.fetch(request({ endpoint: "messages_count_tokens", payload }))
+  expect(result.status).toBe(200)
+  expect(new Headers(result.headers).get("content-type")).toContain("application/json")
+  expect(await new Response(result.body).json()).toEqual({ input_tokens: estimateMessagesInputTokens(payload) })
+  expect(estimateMessagesInputTokens(payload)).toBeGreaterThan(0)
+  expect(payload).toEqual({ model: "messages-model", system: "You are terse.", messages: [{ role: "user", content: "hello world, count me" }] })
+  await expect(provider.fetch(request({ endpoint: "messages_count_tokens", payload: { model: "responses-model", messages: [] } })))
+    .rejects.toThrow("loki_endpoint_unavailable")
+  expect(calls).toBe(0)
 })
 
 test("discovery and inference use fixed Loki egress and authoritative bearer credentials", async () => {

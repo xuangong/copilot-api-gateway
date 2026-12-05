@@ -171,6 +171,55 @@ test("persisted Loki credentials drive catalog discovery and all three native in
   }
 })
 
+test("count_tokens on a Loki-only Messages model is answered locally and /v1/models is unchanged", async () => {
+  const { db, repo } = setupTestPlatform()
+  const originalFetch = globalThis.fetch
+  const owner = "loki-count-owner" as UserId
+  const now = new Date().toISOString()
+  const calls: string[] = []
+  try {
+    await repo.users.create({ id: owner, name: "Fixture", disabled: false, createdAt: now })
+    await repo.apiKeys.save({ id: "count-key", name: "fixture", key: "loki-count-key", ownerId: owner,
+      modelMappingsEnabled: false, modelMappings: [], createdAt: now })
+    const account = { homeAccountId: "fixture", tenantId: "11111111-1111-4111-8111-111111111111" }
+    await repo.upstreams.save({ id: "loki-count", provider: "loki", ownerId: owner, name: "Count Loki", enabled: true,
+      sortOrder: 0, config: { profileId: "loki-df-v1", baseUrl: "https://loki.example/api" },
+      flagOverrides: {}, disabledPublicModelIds: [], proxyFallbackList: [{ id: "direct_fetch" }], createdAt: now, updatedAt: now,
+      state: { version: 1, profileId: "loki-df-v1", generation: "fixture", revision: 1, syncSecretHash: "fixture",
+        assistantStatus: "authorized", account, credential: { accessToken: "fixture-token", tokenType: "Bearer", account, expiresAt: Date.now() + 3_600_000 } } })
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      calls.push(url)
+      if (url.endsWith("/models")) return Response.json({ data: [
+        { id: "claude-opus-5.5", supported_endpoints: ["/v1/messages"] }, { id: "gpt-6-luna", supported_endpoints: ["/responses"] }] })
+      throw new Error("Unexpected fixture egress")
+    }) as typeof fetch
+    const headers = { authorization: "Bearer loki-count-key", "content-type": "application/json" }
+    const listed = await app.request("https://gateway.example/v1/models", { headers })
+    expect(listed.status).toBe(200)
+    const byId = new Map((await listed.json() as { data: Array<{ id: string; supported_endpoints: string[] }> }).data.map(model => [model.id, model]))
+    expect(byId.get("claude-opus-5.5")?.supported_endpoints).toEqual(["/v1/messages"])
+    expect(byId.get("gpt-6-luna")?.supported_endpoints).toEqual(["/responses"])
+    const counted = await app.request("https://gateway.example/v1/messages/count_tokens", { method: "POST", headers,
+      body: JSON.stringify({ model: "claude-opus-5.5", messages: [{ role: "user", content: "count these few words please" }] }) })
+    const body = await counted.text()
+    expect(counted.status, body).toBe(200)
+    const { input_tokens } = JSON.parse(body) as { input_tokens: number }
+    expect(Number.isInteger(input_tokens) && input_tokens > 0).toBe(true)
+    // A Responses-only model is still not countable.
+    const refused = await app.request("https://gateway.example/v1/messages/count_tokens", { method: "POST", headers,
+      body: JSON.stringify({ model: "gpt-6-luna", messages: [{ role: "user", content: "hi" }] }) })
+    expect(refused.status).toBe(404)
+    await refused.text()
+    expect(calls.filter(url => !url.endsWith("/models"))).toEqual([])
+  } finally {
+    globalThis.fetch = originalFetch
+    _clearModelsMemoForTest()
+    __resetPlatformForTests()
+    db.close()
+  }
+})
+
 test("a live Loki refresh that drops names keeps routing them until the configuration changes", async () => {
   const { db, repo } = setupTestPlatform()
   const originalFetch = globalThis.fetch

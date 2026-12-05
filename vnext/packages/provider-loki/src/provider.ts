@@ -12,6 +12,7 @@ import { LOKI_CONVERSATION_HEADERS, lokiConversationId } from "./conversation"
 import { lokiMessagesBetaHeader, normalizeLokiMessages } from "./messages"
 import { lokiRequestShape } from "./diagnostics"
 import { lokiMessagesRejection } from "./rejections"
+import { estimateMessagesInputTokens } from "./token-estimate"
 
 /** How long a live refresh keeps a name Loki has stopped listing. */
 const LOKI_MISSING_RETENTION_MS = 24 * 60 * 60 * 1000
@@ -24,7 +25,7 @@ export interface LokiProviderOptions {
 
 export class LokiProvider implements LlmModelProvider {
   readonly kind = "loki" as const
-  readonly supportedEndpoints = ["messages", "responses", "chat_completions"] as const
+  readonly supportedEndpoints = ["messages", "messages_count_tokens", "responses", "chat_completions"] as const
   readonly inboundHeaderAllowlist = LOKI_CONVERSATION_HEADERS
   readonly name: string
   private readonly baseUrl: string
@@ -103,9 +104,19 @@ export class LokiProvider implements LlmModelProvider {
   probe() { return probeViaModels(() => this.getModels()) }
   getPricingForModelKey(model: string): ModelPricing | null { return lokiModelPricing(this.models.get(model)) }
 
+  /** Loki has no count_tokens route: answer in Anthropic's shape from the local Messages estimate, with no egress. */
+  private countTokensLocally(payload: ProviderRequest["payload"]): ProviderResponse {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) || payload instanceof FormData) throw new Error("loki_endpoint_unavailable")
+    const body = payload as Record<string, unknown>
+    if (typeof body.model !== "string" || !Object.hasOwn(lokiModelEndpoints(this.models.get(body.model)), "messages_count_tokens")) throw new Error("loki_endpoint_unavailable")
+    const response = Response.json({ input_tokens: estimateMessagesInputTokens(body) })
+    return { status: response.status, headers: response.headers, body: response.body }
+  }
+
   async fetch(req: ProviderRequest): Promise<ProviderResponse> {
     req.signal?.throwIfAborted()
     if (req.beforeInference) throw new Error("loki_opaque_replay_unavailable")
+    if (req.endpoint === "messages_count_tokens") return this.countTokensLocally(req.payload)
     if (!isLokiEndpoint(req.endpoint) || req.action === "compact" || !req.payload
       || typeof req.payload !== "object" || Array.isArray(req.payload) || req.payload instanceof FormData) throw new Error("loki_endpoint_unavailable")
     const payload = { ...req.payload } as Record<string, unknown>
