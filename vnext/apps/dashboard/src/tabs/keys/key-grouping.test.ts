@@ -19,6 +19,29 @@ test("groupKeys: ungrouped first, then every group in saved order, keys in list 
   }
 })
 
+test("groupKeys keeps the given order for groups with equal sort_order", () => {
+  const layout = groupKeys(keys, [g("b", 0), g("a", 0)], {})
+  expect(layout.sections.map(s => s.group.id)).toEqual(["b", "a"])
+})
+
+test("helpers do not mutate their inputs", () => {
+  const groups = [g("b", 1), g("a", 0)].map(group => Object.freeze(group))
+  Object.freeze(groups)
+  const frozenKeys = Object.freeze(keys.map(key => Object.freeze({ ...key })))
+  const memberships = Object.freeze({ k1: "a", k2: "b" })
+  const ids = Object.freeze(["a", "b"])
+  const snapshot = JSON.stringify({ groups, frozenKeys, memberships, ids })
+  expect(() => {
+    groupKeys(frozenKeys, groups, memberships)
+    moveGroupIds(groups, "a", 1)
+    applyOrder(groups, ids)
+    withMembership(memberships, "k1", null)
+    withMembership(memberships, "k3", "a")
+    moveMenuEntries(groups, "a")
+  }).not.toThrow()
+  expect(JSON.stringify({ groups, frozenKeys, memberships, ids })).toBe(snapshot)
+})
+
 test("moveGroupIds swaps with the neighbour and stops at either end", () => {
   const groups = [g("a", 0), g("b", 1), g("c", 2)]
   expect(moveGroupIds(groups, "b", -1)).toEqual(["b", "a", "c"])
