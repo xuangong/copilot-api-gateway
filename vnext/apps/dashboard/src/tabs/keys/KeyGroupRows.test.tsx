@@ -24,7 +24,11 @@ test("the header spans every column and exposes its expanded state", () => {
 })
 
 test("delete is enabled only for an empty group, and otherwise says why", () => {
-  const deleteButton = (html: string) => html.match(/<button[^>]*aria-label="Delete group"[^>]*>/)?.[0] ?? ""
+  const deleteButton = (html: string) => {
+    const found = html.match(/<button[^>]*aria-label="Delete group"[^>]*>/)?.[0]
+    if (!found) throw new Error("no Delete group button in the markup")
+    return found
+  }
   expect(deleteButton(header({ count: 0 }))).not.toContain('disabled=""')
   const full = header({ count: 2 })
   expect(deleteButton(full)).toContain('disabled=""')
@@ -32,7 +36,11 @@ test("delete is enabled only for an empty group, and otherwise says why", () => 
 })
 
 test("move buttons follow the group's position", () => {
-  const button = (html: string, label: string) => html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0] ?? ""
+  const button = (html: string, label: string) => {
+    const found = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0]
+    if (!found) throw new Error(`no ${label} button in the markup`)
+    return found
+  }
   const first = header({ canMoveUp: false })
   expect(button(first, "Move group up")).toContain('disabled=""')
   expect(button(first, "Move group down")).not.toContain('disabled=""')
