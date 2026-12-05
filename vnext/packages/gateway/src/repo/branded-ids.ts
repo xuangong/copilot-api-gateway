@@ -9,6 +9,7 @@
 declare const __brand: unique symbol
 
 export type ApiKeyId = string & { readonly [__brand]: 'ApiKeyId' }
+export type ApiKeyGroupId = string & { readonly [__brand]: 'ApiKeyGroupId' }
 export type DumpRecordId = string & { readonly [__brand]: 'DumpRecordId' }
 export type UpstreamId = string & { readonly [__brand]: 'UpstreamId' }
 export type UserId = string & { readonly [__brand]: 'UserId' }

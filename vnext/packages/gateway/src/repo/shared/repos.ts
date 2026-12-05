@@ -10,6 +10,7 @@ import { SharedSyncDeviceRepo, SharedSyncSourceRepo } from "./sync.ts"
 import { SharedTelemetryRepo } from "./telemetry.ts"
 import { SharedProtectionRepo } from "./protection.ts"
 import { SharedQuotaBalanceRepo } from "./quota-balance.ts"
+import { SharedApiKeyGroupRepo } from "./api-key-groups.ts"
 import type { SyncedUpstreamInput, SyncedUpstreamOutcome } from "../sync.ts"
 import { SharedPerformanceMetricsRepo } from "../performance-metrics"
 import type {
@@ -1444,6 +1445,7 @@ export function buildSharedRepo(x: SqlExecutor): Repo {
       return row.revision
     },
     apiKeys: new SharedApiKeyRepo(x),
+    apiKeyGroups: new SharedApiKeyGroupRepo(x),
     github: new SharedGitHubRepo(x),
     upstreams,
     catalogs: new SharedCatalogRepo(x, upstreams),

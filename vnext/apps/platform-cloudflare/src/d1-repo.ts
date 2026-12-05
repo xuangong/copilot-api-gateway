@@ -193,6 +193,7 @@ class D1Executor implements SqlExecutor {
 export class D1Repo implements Repo {
   configurationRevision: Repo["configurationRevision"]
   apiKeys: Repo["apiKeys"]
+  apiKeyGroups: Repo["apiKeyGroups"]
   github: Repo["github"]
   upstreams: Repo["upstreams"]
   catalogs: Repo["catalogs"]
@@ -225,6 +226,7 @@ export class D1Repo implements Repo {
     const shared = buildSharedRepo(new D1Executor(db))
     this.configurationRevision = shared.configurationRevision
     this.apiKeys = shared.apiKeys
+    this.apiKeyGroups = shared.apiKeyGroups
     this.github = shared.github
     this.upstreams = shared.upstreams
     this.catalogs = shared.catalogs

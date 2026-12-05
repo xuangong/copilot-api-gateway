@@ -4,7 +4,7 @@ import type { UsageOverview, UsageOverviewQuery } from "./usage-overview"
 import type { PerformanceMetricsRepo } from "./performance-metrics"
 import type { BillingDimension, ModelPricing, UpstreamRecord, UpstreamKind } from "@vibe-llm/protocols/common"
 import type { ProxyRepo, ProxyBackoffRepo } from "@vibe-core/proxy-repo"
-import type { ApiKeyId, DeviceCodeToken, GitHubAccountId, InviteCodeId, ResponsesItemId, SessionToken, SetupLeaseId, UpstreamId, UserId } from "./branded-ids.ts"
+import type { ApiKeyGroupId, ApiKeyId, DeviceCodeToken, GitHubAccountId, InviteCodeId, ResponsesItemId, SessionToken, SetupLeaseId, UpstreamId, UserId } from "./branded-ids.ts"
 import type { ApiKeyModelMapping } from '../shared/api-key-model-mappings.ts'
 import type { UpstreamWriteTarget, StoredUpstreamRecord as CoreStoredUpstreamRecord } from '@vibe-core/upstream-repo'
 
@@ -206,6 +206,30 @@ export interface ApiKeyRepo {
   deleteAll(): Promise<void>
   /** Bump last_used_at to now. No-op if id does not exist. */
   touchLastUsed(id: ApiKeyId): Promise<void>
+}
+
+/** A user's own named bucket for the keys they can see. Purely a dashboard view; nothing else reads it. */
+export interface ApiKeyGroup {
+  id: ApiKeyGroupId
+  userId: UserId
+  name: string
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ApiKeyGroupMembership {
+  keyId: ApiKeyId
+  groupId: ApiKeyGroupId
+}
+
+/** Every method is scoped by `userId` in its WHERE clause: nobody can read or change another user's group, even by guessing its id. */
+export interface ApiKeyGroupRepo {
+  /** Ordered by sort_order, then created_at. */
+  listByUser(userId: UserId): Promise<ApiKeyGroup[]>
+  /** Appends after the user's last group. The name check and the insert are one statement. */
+  create(userId: UserId, name: string): Promise<ApiKeyGroup | "name_taken">
+  rename(userId: UserId, id: ApiKeyGroupId, name: string): Promise<ApiKeyGroup | "not_found" | "name_taken">
 }
 
 export interface GitHubRepo {
@@ -613,6 +637,7 @@ export interface Repo {
   /** Monotonic configuration revision, advanced transactionally by database triggers. */
   configurationRevision?(): Promise<number>
   apiKeys: ApiKeyRepo
+  apiKeyGroups: ApiKeyGroupRepo
   github: GitHubRepo
   upstreams: UpstreamRepo
   catalogs: CatalogRepo

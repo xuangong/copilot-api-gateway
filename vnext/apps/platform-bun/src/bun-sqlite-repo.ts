@@ -39,6 +39,7 @@ class SqliteExecutor implements SqlExecutor {
 export class BunSqliteRepo implements Repo {
   configurationRevision: Repo["configurationRevision"]
   apiKeys: Repo["apiKeys"]
+  apiKeyGroups: Repo["apiKeyGroups"]
   github: Repo["github"]
   upstreams: Repo["upstreams"]
   catalogs: Repo["catalogs"]
@@ -72,6 +73,7 @@ export class BunSqliteRepo implements Repo {
     const shared = buildSharedRepo(new SqliteExecutor(db))
     this.configurationRevision = shared.configurationRevision
     this.apiKeys = shared.apiKeys
+    this.apiKeyGroups = shared.apiKeyGroups
     this.github = shared.github
     this.upstreams = shared.upstreams
     this.catalogs = shared.catalogs
