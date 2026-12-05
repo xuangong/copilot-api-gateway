@@ -137,3 +137,68 @@ test("PUT /order takes exactly the user's group ids", async () => {
   expect(res.status).toBe(204)
   expect(((await (await call(asUser(ALICE), "GET", "/")).json()) as { groups: { name: string }[] }).groups.map(g => g.name)).toEqual(["B", "A"])
 })
+
+const put = (auth: FullAuthCtx, keyIdValue: string, group_id: string | null) => call(auth, "PUT", `/members/${keyIdValue}`, { group_id })
+const membershipsOf = async (auth: FullAuthCtx) => ((await (await call(auth, "GET", "/")).json()) as { memberships: Record<string, string> }).memberships
+
+test("an owner moves a key into a group, between groups and out again", async () => {
+  const key = await createApiKey("k", ALICE)
+  const work = await newGroup(asUser(ALICE), "Work")
+  const home = await newGroup(asUser(ALICE), "Home")
+  expect((await put(asUser(ALICE), key.id, work)).status).toBe(204)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({ [key.id]: work })
+  expect((await put(asUser(ALICE), key.id, home)).status).toBe(204)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({ [key.id]: home })
+  expect((await put(asUser(ALICE), key.id, null)).status).toBe(204)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({})
+})
+
+test("an assignee groups an assigned key without the right to manage it", async () => {
+  const key = await createApiKey("shared", BOB)
+  await repo.keyAssignments.assign(key.id, ALICE, BOB)
+  const mine = await newGroup(asUser(ALICE), "From Bob")
+  expect((await put(asUser(ALICE), key.id, mine)).status).toBe(204)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({ [key.id]: mine })
+  expect(await membershipsOf(asUser(BOB))).toEqual({})
+})
+
+test("a key the user cannot see, an unknown key, or another user's group is 404", async () => {
+  const bobsKey = await createApiKey("private", BOB)
+  const aliceKey = await createApiKey("mine", ALICE)
+  const mine = await newGroup(asUser(ALICE), "Mine")
+  const bobsGroup = await newGroup(asUser(BOB), "Bob's")
+  expect((await put(asUser(ALICE), bobsKey.id, mine)).status).toBe(404)
+  expect((await put(asUser(ALICE), "no-such-key", mine)).status).toBe(404)
+  expect((await put(asUser(ALICE), aliceKey.id, bobsGroup)).status).toBe(404)
+  expect((await put(asUser(ALICE), aliceKey.id, "not-a-group")).status).toBe(404)
+  expect((await call(asUser(ALICE), "PUT", `/members/${aliceKey.id}`, { group: mine })).status).toBe(400)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({})
+})
+
+test("an admin groups any key", async () => {
+  const admin = "u_admin" as UserId
+  const key = await createApiKey("k", ALICE)
+  const ops = await newGroup(asAdmin(admin), "Ops")
+  expect((await put(asAdmin(admin), key.id, ops)).status).toBe(204)
+  expect(await membershipsOf(asAdmin(admin))).toEqual({ [key.id]: ops })
+})
+
+test("GET drops a key the user was unassigned from; reassigning brings its old group back", async () => {
+  const key = await createApiKey("shared", BOB)
+  await repo.keyAssignments.assign(key.id, ALICE, BOB)
+  const mine = await newGroup(asUser(ALICE), "From Bob")
+  await put(asUser(ALICE), key.id, mine)
+  await repo.keyAssignments.unassign(key.id, ALICE)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({})
+  await repo.keyAssignments.assign(key.id, ALICE, BOB)
+  expect(await membershipsOf(asUser(ALICE))).toEqual({ [key.id]: mine })
+})
+
+test("a group holding only an unassigned key's leftover row can be deleted", async () => {
+  const key = await createApiKey("shared", BOB)
+  await repo.keyAssignments.assign(key.id, ALICE, BOB)
+  const mine = await newGroup(asUser(ALICE), "From Bob")
+  await put(asUser(ALICE), key.id, mine)
+  await repo.keyAssignments.unassign(key.id, ALICE)
+  expect((await call(asUser(ALICE), "DELETE", `/${mine}`)).status).toBe(204)
+})

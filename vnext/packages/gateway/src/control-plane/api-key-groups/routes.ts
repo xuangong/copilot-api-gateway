@@ -109,3 +109,21 @@ apiKeyGroupsRouter.put("/order", async (c) => {
   await getRepo().apiKeyGroups.reorder(userId, ordered)
   return c.body(null, 204, NO_STORE)
 })
+
+apiKeyGroupsRouter.put("/members/:keyId", async (c) => {
+  const key = keyId.safeParse(c.req.param("keyId"))
+  if (!key.success) return notFound()
+  const parsed = memberBody.safeParse(await readJson(c))
+  if (!parsed.success) return fail(400, "invalid_body")
+  const viewer = c.get("viewer")
+  // Grouping needs only sight of the key, not the right to manage it.
+  if (!(await canSeeKey(viewer, key.data))) return notFound()
+  let target: ApiKeyGroupId | null = null
+  if (parsed.data.group_id !== null) {
+    const id = groupId.safeParse(parsed.data.group_id)
+    if (!id.success) return notFound()
+    target = id.data
+  }
+  if (!(await getRepo().apiKeyGroups.setMembership(viewer.userId, key.data, target))) return notFound()
+  return c.body(null, 204, NO_STORE)
+})
