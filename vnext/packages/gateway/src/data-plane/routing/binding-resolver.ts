@@ -97,6 +97,29 @@ export async function resolveBinding(
   return null
 }
 
+/**
+ * Whether any visible upstream lists `model` (or its composite base) for
+ * `endpoint`. Only reads the routing projection: no provider is built, no
+ * quota balance runs, and pauses are ignored. For wording an error after
+ * resolveBinding found nothing for a different endpoint.
+ */
+export async function servesEndpoint(
+  model: string,
+  endpoint: EndpointKey,
+  opts: Pick<ResolveBindingOptions, 'ownerId' | 'upstreamIds' | 'copilot' | 'pin'> = {},
+): Promise<boolean> {
+  const parsed = parseModelRouting(model)
+  const upstreamPin = opts.pin ?? parsed.upstreamPin
+  const composite = parseCompositeModelId(parsed.bareModel)
+  const ids = composite.baseId && composite.baseId !== parsed.bareModel ? [parsed.bareModel, composite.baseId] : [parsed.bareModel]
+  try {
+    const bindings = await listRoutingBindings(routingScope(opts.ownerId), { upstreamIds: opts.upstreamIds, pin: upstreamPin, copilot: opts.copilot })
+    return bindings.find(ids).some(descriptor => (!upstreamPin || descriptor.upstream === upstreamPin) && descriptor.model.endpoints[endpoint] !== undefined)
+  } catch {
+    return false
+  }
+}
+
 export function pinFromPayload(
   payload: { __upstreamPin?: unknown } | Record<string, unknown>,
 ): string | undefined {

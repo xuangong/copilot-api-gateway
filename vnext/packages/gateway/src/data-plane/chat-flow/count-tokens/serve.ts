@@ -2,7 +2,7 @@ import { withDumpExceptionCleanup } from '@vibe-core/chat-flow-kit'
 // packages/gateway/src/data-plane/chat-flow/count-tokens/serve.ts
 import type { DataPlaneAuthCtx } from '../../models/routes.ts'
 import { parseMessagesCountTokensPayload } from '../../parsers.ts'
-import { effectiveFlags, resolveBinding } from '../../routing/binding-resolver.ts'
+import { effectiveFlags, resolveBinding, servesEndpoint } from '../../routing/binding-resolver.ts'
 import { withoutClaudeCodeBeta } from '../messages/interceptors/with-billing-attribution-stripped.ts'
 import { resolveKeyModel } from '../../routing/key-model-mapping.ts'
 import { forwardUpstreamError } from '../../errors/forward.ts'
@@ -43,11 +43,20 @@ export async function serveCountTokens(args: CountTokensServeArgs): Promise<Resp
       anthropicErrors: true,
     })
     if (!binding) {
+      // GET /v1/models lists a model that only a non-counting upstream serves, so do not send the client there.
+      const servedForMessages = await servesEndpoint(resolved.routedModel, 'messages', {
+        ownerId: args.auth.userId,
+        upstreamIds: args.auth.routingPolicy?.upstreamIds,
+        copilot: args.auth.copilot,
+        pin: resolved.upstreamPin,
+      })
       return tee(jsonErrorWrap(404, {
         type: 'error',
         error: {
           type: 'invalid_request_error',
-          message: `No messages_count_tokens upstream available for model: ${payload.model}. Run GET /v1/models for available ids.`,
+          message: servedForMessages
+            ? `Model ${payload.model} is available for messages, but none of its upstreams can count tokens.`
+            : `No messages_count_tokens upstream available for model: ${payload.model}. Run GET /v1/models for available ids.`,
         },
       }))
     }
