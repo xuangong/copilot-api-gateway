@@ -26,11 +26,13 @@ export const LIVE_KEY_GROUPS_API: KeyGroupsApi = {
 
 export interface KeyGroupsSnapshot {
   loaded: boolean
+  /** The last reported load failed (the UI then falls back to the flat table). Cleared by a successful load. */
+  failed: boolean
   groups: KeyGroup[]
   memberships: Record<string, string>
 }
 
-export const EMPTY_KEY_GROUPS: KeyGroupsSnapshot = { loaded: false, groups: [], memberships: {} }
+export const EMPTY_KEY_GROUPS: KeyGroupsSnapshot = { loaded: false, failed: false, groups: [], memberships: {} }
 
 const sorted = (groups: readonly KeyGroup[]) => [...groups].sort((a, b) => a.sort_order - b.sort_order)
 
@@ -72,14 +74,17 @@ export class KeyGroupsController {
     return run
   }
 
-  /** Reloads from the server. Returns false on failure; the caller decides whether to report it. */
+  /** Reloads from the server. Returns false on failure; a reported failure also marks the snapshot `failed`. */
   private async fetch(report: boolean): Promise<boolean> {
     try {
       const response = await this.api.list()
-      this.set({ loaded: true, groups: sorted(response.groups), memberships: response.memberships })
+      this.set({ loaded: true, failed: false, groups: sorted(response.groups), memberships: response.memberships })
       return true
     } catch (error) {
-      if (report) this.onError(error)
+      if (report) {
+        this.onError(error)
+        this.set({ ...this.state, failed: true })
+      }
       return false
     }
   }
@@ -148,9 +153,15 @@ export class KeyGroupsController {
     }))
   }
 
+  /**
+   * Resolves true as soon as the group exists, so a name dialog can close (resubmitting would only hit name_taken).
+   * The move is queued right after; if the server refuses it, `onError` reports it like any other change.
+   */
   async createAndMove(keyId: string, name: string): Promise<boolean> {
     const group = await this.create(name)
-    return group === null ? false : this.setMembership(keyId, group.id)
+    if (group === null) return false
+    void this.setMembership(keyId, group.id)
+    return true
   }
 }
 

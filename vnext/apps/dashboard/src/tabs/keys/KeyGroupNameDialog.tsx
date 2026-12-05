@@ -33,7 +33,7 @@ export function KeyGroupNameDialog({ title, initial, submitLabel, onSubmit, onCl
   return (
     <Dialog
       open
-      onOpenChange={(open) => { if (!open) onClose() }}
+      onOpenChange={(open) => { if (!open && !busy) onClose() }}
       title={title}
       footer={
         <>
@@ -47,12 +47,14 @@ export function KeyGroupNameDialog({ title, initial, submitLabel, onSubmit, onCl
         <input
           type="text"
           value={name}
-          maxLength={KEY_GROUP_NAME_MAX}
+          // A paste guard only: maxLength counts UTF-16 units of the untrimmed text, so the real limit is `valid` (code points, trimmed).
+          maxLength={KEY_GROUP_NAME_MAX * 2}
           autoFocus
           disabled={busy}
           onChange={(event) => setName(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            // Enter that confirms an IME composition (CJK input) must not submit.
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault()
               void submit()
             }

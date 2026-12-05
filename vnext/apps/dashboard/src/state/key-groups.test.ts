@@ -68,7 +68,7 @@ test("load sorts groups and marks the snapshot loaded", async () => {
   const { c } = controller(s.api)
   expect(c.snapshot.loaded).toBe(false)
   await c.load()
-  expect(c.snapshot).toEqual({ loaded: true, groups: [g("a", 0), g("b", 1)], memberships: { k1: "a" } })
+  expect(c.snapshot).toEqual({ loaded: true, failed: false, groups: [g("a", 0), g("b", 1)], memberships: { k1: "a" } })
 })
 
 test("a membership change shows before the server answers", async () => {
@@ -161,18 +161,48 @@ test("create appends the server's group; createAndMove then moves the key into i
   const { c } = controller(s.api)
   await c.load()
   expect(await c.createAndMove("k1", "Fresh")).toBe(true)
+  await settle()
   expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "new_Fresh"])
   expect(c.snapshot.memberships).toEqual({ k1: "new_Fresh" })
   s.state.refuse = 1
   expect(await c.createAndMove("k2", "Clash")).toBe(false)
+  await settle()
   expect(s.calls.filter(call => call.startsWith("member"))).toEqual(["member k1 new_Fresh"])
 })
 
-test("a failed load reports and stays unloaded", async () => {
-  const s = server([])
+test("createAndMove succeeds once the group exists, even if the move is then refused", async () => {
+  const s = server([g("a", 0)])
+  const refusingMove: KeyGroupsApi = { ...s.api, setMembership: async () => { throw new Error("refused") } }
+  const { c, errors } = controller(refusingMove)
+  await c.load()
+  expect(await c.createAndMove("k1", "Fresh")).toBe(true)
+  expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "new_Fresh"])
+  await settle()
+  expect(s.calls).toEqual(["list", "create Fresh", "list"])
+  expect(errors).toHaveLength(1)
+  expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "new_Fresh"])
+  expect(c.snapshot.memberships).toEqual({})
+})
+
+test("a failed load reports, stays unloaded and marks the snapshot failed; a later load clears it", async () => {
+  const s = server([g("a", 0)])
   const { c, errors } = controller(s.api)
   s.state.refuse = 1
   await c.load()
   expect(c.snapshot.loaded).toBe(false)
+  expect(c.snapshot.failed).toBe(true)
   expect(errors).toHaveLength(1)
+  await c.load()
+  expect(c.snapshot.loaded).toBe(true)
+  expect(c.snapshot.failed).toBe(false)
+})
+
+test("a reload that fails after a refused change does not mark the snapshot failed", async () => {
+  const s = server([g("a", 0)])
+  const { c } = controller(s.api)
+  await c.load()
+  s.state.refuse = 2
+  expect(await c.rename("a", "Renamed")).toBe(false)
+  expect(c.snapshot.failed).toBe(false)
+  expect(c.snapshot.loaded).toBe(true)
 })

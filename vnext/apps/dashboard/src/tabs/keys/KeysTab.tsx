@@ -49,6 +49,8 @@ export function KeysTab() {
   const keyGroups = useKeyGroups(groupingUserId)
   const groupCtl = keyGroups.controller
   const groupsOn = groupCtl !== null && keyGroups.snapshot.loaded
+  // Until the groups arrive, show the skeleton rather than flashing the flat table; a failed load falls back to it.
+  const groupsPending = groupCtl !== null && !keyGroups.snapshot.loaded && !keyGroups.snapshot.failed
   const groupIds = useMemo(() => keyGroups.snapshot.groups.map((group) => group.id), [keyGroups.snapshot.groups])
   const [collapsed, toggleCollapsed] = useCollapsedKeyGroups(groupingUserId, groupIds)
   const layout = useMemo(
@@ -56,7 +58,8 @@ export function KeysTab() {
     [store.keys, keyGroups.snapshot.groups, keyGroups.snapshot.memberships],
   )
   const [nameDialog, setNameDialog] = useState<NameDialogState | null>(null)
-  const showTable = store.keys.length > 0 || (groupsOn && keyGroups.snapshot.groups.length > 0)
+  const showTable = !groupsPending && (store.keys.length > 0 || (groupsOn && keyGroups.snapshot.groups.length > 0))
+  const showSkeleton = groupsPending || (store.loading && store.keys.length === 0)
 
   const submitCreate = async () => {
     const trimmed = newKeyName.trim()
@@ -158,8 +161,8 @@ export function KeysTab() {
       />
 
       <Card className="mb-4">
-        {!showTable && !store.loading ? <EmptyState title={t("dash.noApiKeys")} /> : null}
-        {store.loading && store.keys.length === 0 ? (
+        {!showTable && !showSkeleton && !store.loading ? <EmptyState title={t("dash.noApiKeys")} /> : null}
+        {showSkeleton ? (
           <div className="space-y-3 py-2">
             <div className="h-10 bg-muted rounded-sm animate-pulse" />
             <div className="h-10 bg-muted rounded-sm animate-pulse" />
