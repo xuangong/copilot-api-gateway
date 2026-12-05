@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import * as liveApi from "../api/key-groups"
 import type { KeyGroup, KeyGroupsResponse } from "../api/key-groups"
 import { applyOrder, moveGroupIds, withMembership } from "../tabs/keys/key-grouping"
@@ -35,9 +35,9 @@ export const EMPTY_KEY_GROUPS: KeyGroupsSnapshot = { loaded: false, groups: [], 
 const sorted = (groups: readonly KeyGroup[]) => [...groups].sort((a, b) => a.sort_order - b.sort_order)
 
 /**
- * The signed-in user's key groups. Every change shows at once. If the server refuses it, the snapshot from before
- * the change is restored and `onError` gets the refusal. A refusal can therefore also undo another change made
- * while it was in flight, which is acceptable for a view preference; reloading the page gives the server's truth.
+ * The signed-in user's key groups. Every change shows at once. If the server refuses it, `onError` gets the refusal
+ * and the state is reloaded from the server, whose state is the truth after a refusal. Restoring a saved snapshot
+ * instead would also undo other changes that succeeded while the refused one was in flight.
  */
 export class KeyGroupsController {
   private state: KeyGroupsSnapshot = EMPTY_KEY_GROUPS
@@ -58,14 +58,13 @@ export class KeyGroupsController {
   }
 
   private async optimistic(next: KeyGroupsSnapshot, send: () => Promise<unknown>): Promise<boolean> {
-    const before = this.state
     this.set(next)
     try {
       await send()
       return true
     } catch (error) {
-      this.set(before)
       this.onError(error)
+      await this.load()
       return false
     }
   }
@@ -120,14 +119,23 @@ export class KeyGroupsController {
 export function useKeyGroups(userId: string | null): { snapshot: KeyGroupsSnapshot; controller: KeyGroupsController | null } {
   const { push: toast } = useToast()
   const t = useT()
-  const [snapshot, setSnapshot] = useState<KeyGroupsSnapshot>(EMPTY_KEY_GROUPS)
-  const controller = useMemo(
-    () => (userId === null ? null : new KeyGroupsController(LIVE_KEY_GROUPS_API, setSnapshot, (error) => toast(keyGroupErrorText(error, t), "error"))),
-    [userId, toast, t],
-  )
+  const report = useRef({ toast, t })
   useEffect(() => {
-    setSnapshot(EMPTY_KEY_GROUPS)
+    report.current = { toast, t }
+  }, [toast, t])
+  // The state names the controller that wrote it, so a late answer for a previous user is never shown for this one.
+  const [state, setState] = useState<{ owner: KeyGroupsController | null; snapshot: KeyGroupsSnapshot }>({ owner: null, snapshot: EMPTY_KEY_GROUPS })
+  const controller = useMemo(() => {
+    if (userId === null) return null
+    const c: KeyGroupsController = new KeyGroupsController(
+      LIVE_KEY_GROUPS_API,
+      (snapshot) => setState({ owner: c, snapshot }),
+      (error) => report.current.toast(keyGroupErrorText(error, report.current.t), "error"),
+    )
+    return c
+  }, [userId])
+  useEffect(() => {
     void controller?.load()
   }, [controller])
-  return { snapshot, controller }
+  return { snapshot: state.owner === controller ? state.snapshot : EMPTY_KEY_GROUPS, controller }
 }

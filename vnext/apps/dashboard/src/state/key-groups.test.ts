@@ -4,23 +4,43 @@ import { KeyGroupsController, type KeyGroupsApi, type KeyGroupsSnapshot } from "
 
 const g = (id: string, sort_order: number): KeyGroup => ({ id, name: id.toUpperCase(), sort_order })
 
-/** A stand-in server: records calls, and refuses the next call when `refuseNext` is set. */
-function server(groups: KeyGroup[], memberships: Record<string, string> = {}) {
+/**
+ * A stand-in server: records calls, refuses the next call when `refuseNext` is set, and applies every call it
+ * accepts to its own lists (`data`), which is what `list` answers with.
+ */
+function server(initialGroups: KeyGroup[], initialMemberships: Record<string, string> = {}) {
   const calls: string[] = []
   const state = { refuseNext: false }
+  const data = { groups: [...initialGroups], memberships: { ...initialMemberships } }
   const step = async (call: string) => {
     calls.push(call)
     if (state.refuseNext) { state.refuseNext = false; throw new Error("refused") }
   }
   const api: KeyGroupsApi = {
-    list: async () => { await step("list"); return { groups, memberships } },
-    create: async (name) => { await step(`create ${name}`); return { id: `new_${name}`, name, sort_order: groups.length } },
-    rename: async (id, name) => { await step(`rename ${id} ${name}`); return { id, name, sort_order: 0 } },
-    remove: async (id) => { await step(`remove ${id}`) },
-    reorder: async (ids) => { await step(`reorder ${ids.join(",")}`) },
-    setMembership: async (keyId, groupId) => { await step(`member ${keyId} ${groupId}`) },
+    list: async () => { await step("list"); return { groups: data.groups.map(group => ({ ...group })), memberships: { ...data.memberships } } },
+    create: async (name) => {
+      await step(`create ${name}`)
+      const group = { id: `new_${name}`, name, sort_order: data.groups.length }
+      data.groups.push(group)
+      return { ...group }
+    },
+    rename: async (id, name) => {
+      await step(`rename ${id} ${name}`)
+      data.groups = data.groups.map(group => (group.id === id ? { ...group, name } : group))
+      return { id, name, sort_order: 0 }
+    },
+    remove: async (id) => { await step(`remove ${id}`); data.groups = data.groups.filter(group => group.id !== id) },
+    reorder: async (ids) => {
+      await step(`reorder ${ids.join(",")}`)
+      data.groups = ids.flatMap((id, index) => data.groups.filter(group => group.id === id).map(group => ({ ...group, sort_order: index })))
+    },
+    setMembership: async (keyId, groupId) => {
+      await step(`member ${keyId} ${groupId}`)
+      if (groupId === null) delete data.memberships[keyId]
+      else data.memberships[keyId] = groupId
+    },
   }
-  return { api, calls, state }
+  return { api, calls, state, data }
 }
 
 function controller(api: KeyGroupsApi) {
@@ -62,6 +82,35 @@ test("a refused change is rolled back and reported", async () => {
   expect(await c.move("b", -1)).toBe(false)
   expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "b"])
   expect(errors).toHaveLength(3)
+})
+
+test("a refused membership change goes back to the server's value and reloads", async () => {
+  const s = server([g("a", 0), g("b", 1)], { k1: "a" })
+  const { c, errors } = controller(s.api)
+  await c.load()
+  s.state.refuseNext = true
+  expect(await c.setMembership("k1", "b")).toBe(false)
+  expect(c.snapshot.memberships).toEqual({ k1: "a" })
+  expect(s.calls).toEqual(["list", "member k1 b", "list"])
+  expect(errors).toHaveLength(1)
+  expect(errors[0]).toBeInstanceOf(Error)
+  expect((errors[0] as Error).message).toBe("refused")
+})
+
+test("a refused change does not undo another change that succeeded meanwhile", async () => {
+  const s = server([g("a", 0), g("b", 1)])
+  const { c, errors } = controller(s.api)
+  await c.load()
+  s.state.refuseNext = true
+  const refused = c.rename("a", "Renamed")
+  const accepted = c.setMembership("k1", "a")
+  expect(await refused).toBe(false)
+  expect(await accepted).toBe(true)
+  expect(errors).toHaveLength(1)
+  expect(c.snapshot.groups).toEqual(s.data.groups)
+  expect(c.snapshot.memberships).toEqual(s.data.memberships)
+  expect(c.snapshot.memberships).toEqual({ k1: "a" })
+  expect(c.snapshot.groups[0]?.name).toBe("A")
 })
 
 test("move reorders locally and sends the full id list; at an end it does nothing", async () => {
