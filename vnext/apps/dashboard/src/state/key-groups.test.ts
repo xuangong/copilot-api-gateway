@@ -4,17 +4,30 @@ import { KeyGroupsController, type KeyGroupsApi, type KeyGroupsSnapshot } from "
 
 const g = (id: string, sort_order: number): KeyGroup => ({ id, name: id.toUpperCase(), sort_order })
 
+/** Lets every already-queued microtask and the controller's queue run. */
+const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+
 /**
- * A stand-in server: records calls, refuses the next call when `refuseNext` is set, and applies every call it
- * accepts to its own lists (`data`), which is what `list` answers with.
+ * A stand-in server: records calls and applies every call it accepts to its own lists (`data`), which is what `list`
+ * answers with. `state.refuse` is how many of the next calls it refuses. `hold()` makes the next call wait until the
+ * returned function is called.
  */
 function server(initialGroups: KeyGroup[], initialMemberships: Record<string, string> = {}) {
   const calls: string[] = []
-  const state = { refuseNext: false }
+  const state = { refuse: 0, gate: null as Promise<void> | null }
   const data = { groups: [...initialGroups], memberships: { ...initialMemberships } }
+  const hold = () => {
+    let release: () => void = () => undefined
+    state.gate = new Promise<void>(resolve => { release = resolve })
+    return release
+  }
   const step = async (call: string) => {
     calls.push(call)
-    if (state.refuseNext) { state.refuseNext = false; throw new Error("refused") }
+    const refused = state.refuse > 0
+    if (refused) state.refuse--
+    const gate = state.gate
+    if (gate !== null) { state.gate = null; await gate }
+    if (refused) throw new Error("refused")
   }
   const api: KeyGroupsApi = {
     list: async () => { await step("list"); return { groups: data.groups.map(group => ({ ...group })), memberships: { ...data.memberships } } },
@@ -40,7 +53,7 @@ function server(initialGroups: KeyGroup[], initialMemberships: Record<string, st
       else data.memberships[keyId] = groupId
     },
   }
-  return { api, calls, state, data }
+  return { api, calls, state, data, hold }
 }
 
 function controller(api: KeyGroupsApi) {
@@ -62,23 +75,26 @@ test("a membership change shows before the server answers", async () => {
   const s = server([g("a", 0)])
   const { c, seen } = controller(s.api)
   await c.load()
+  const release = s.hold()
   const done = c.setMembership("k1", "a")
+  await settle()
   expect(seen.at(-1)?.memberships).toEqual({ k1: "a" })
+  release()
   expect(await done).toBe(true)
   expect(s.calls).toEqual(["list", "member k1 a"])
 })
 
-test("a refused change is rolled back and reported", async () => {
+test("a refused change is reported and the server's state reloaded", async () => {
   const s = server([g("a", 0), g("b", 1)], { k1: "a" })
   const { c, errors } = controller(s.api)
   await c.load()
-  s.state.refuseNext = true
+  s.state.refuse = 1
   expect(await c.remove("b")).toBe(false)
   expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "b"])
-  s.state.refuseNext = true
+  s.state.refuse = 1
   expect(await c.rename("a", "Renamed")).toBe(false)
   expect(c.snapshot.groups[0]?.name).toBe("A")
-  s.state.refuseNext = true
+  s.state.refuse = 1
   expect(await c.move("b", -1)).toBe(false)
   expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "b"])
   expect(errors).toHaveLength(3)
@@ -88,7 +104,7 @@ test("a refused membership change goes back to the server's value and reloads", 
   const s = server([g("a", 0), g("b", 1)], { k1: "a" })
   const { c, errors } = controller(s.api)
   await c.load()
-  s.state.refuseNext = true
+  s.state.refuse = 1
   expect(await c.setMembership("k1", "b")).toBe(false)
   expect(c.snapshot.memberships).toEqual({ k1: "a" })
   expect(s.calls).toEqual(["list", "member k1 b", "list"])
@@ -97,15 +113,32 @@ test("a refused membership change goes back to the server's value and reloads", 
   expect((errors[0] as Error).message).toBe("refused")
 })
 
-test("a refused change does not undo another change that succeeded meanwhile", async () => {
+test("a refusal whose reload also fails undoes the change and reports once", async () => {
+  const s = server([g("a", 0), g("b", 1)], { k1: "a" })
+  const { c, errors } = controller(s.api)
+  await c.load()
+  const before = c.snapshot
+  s.state.refuse = 2
+  expect(await c.setMembership("k1", "b")).toBe(false)
+  expect(c.snapshot).toEqual(before)
+  expect(s.calls).toEqual(["list", "member k1 b", "list"])
+  expect(errors).toHaveLength(1)
+})
+
+test("changes run one at a time; a refused change does not undo one that follows it", async () => {
   const s = server([g("a", 0), g("b", 1)])
   const { c, errors } = controller(s.api)
   await c.load()
-  s.state.refuseNext = true
+  s.state.refuse = 1
+  const release = s.hold()
   const refused = c.rename("a", "Renamed")
   const accepted = c.setMembership("k1", "a")
+  await settle()
+  expect(s.calls).toEqual(["list", "rename a Renamed"])
+  release()
   expect(await refused).toBe(false)
   expect(await accepted).toBe(true)
+  expect(s.calls).toEqual(["list", "rename a Renamed", "list", "member k1 a"])
   expect(errors).toHaveLength(1)
   expect(c.snapshot.groups).toEqual(s.data.groups)
   expect(c.snapshot.memberships).toEqual(s.data.memberships)
@@ -130,7 +163,7 @@ test("create appends the server's group; createAndMove then moves the key into i
   expect(await c.createAndMove("k1", "Fresh")).toBe(true)
   expect(c.snapshot.groups.map(group => group.id)).toEqual(["a", "new_Fresh"])
   expect(c.snapshot.memberships).toEqual({ k1: "new_Fresh" })
-  s.state.refuseNext = true
+  s.state.refuse = 1
   expect(await c.createAndMove("k2", "Clash")).toBe(false)
   expect(s.calls.filter(call => call.startsWith("member"))).toEqual(["member k1 new_Fresh"])
 })
@@ -138,7 +171,7 @@ test("create appends the server's group; createAndMove then moves the key into i
 test("a failed load reports and stays unloaded", async () => {
   const s = server([])
   const { c, errors } = controller(s.api)
-  s.state.refuseNext = true
+  s.state.refuse = 1
   await c.load()
   expect(c.snapshot.loaded).toBe(false)
   expect(errors).toHaveLength(1)

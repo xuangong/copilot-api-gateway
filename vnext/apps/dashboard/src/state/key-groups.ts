@@ -34,13 +34,21 @@ export const EMPTY_KEY_GROUPS: KeyGroupsSnapshot = { loaded: false, groups: [], 
 
 const sorted = (groups: readonly KeyGroup[]) => [...groups].sort((a, b) => a.sort_order - b.sort_order)
 
+/** What an optimistic change does: the snapshot to show at once, and the request that makes it true. */
+interface Plan {
+  next: KeyGroupsSnapshot
+  send: () => Promise<unknown>
+}
+
 /**
- * The signed-in user's key groups. Every change shows at once. If the server refuses it, `onError` gets the refusal
- * and the state is reloaded from the server, whose state is the truth after a refusal. Restoring a saved snapshot
- * instead would also undo other changes that succeeded while the refused one was in flight.
+ * The signed-in user's key groups. Operations run one at a time, each starting from the state the previous one left.
+ * A change shows as soon as its turn starts (at once when nothing else is in flight). If the server refuses it,
+ * `onError` gets the refusal and the state is reloaded from the server, or the change is undone if the reload fails
+ * too. Running one at a time means the reload never races another change.
  */
 export class KeyGroupsController {
   private state: KeyGroupsSnapshot = EMPTY_KEY_GROUPS
+  private queue: Promise<unknown> = Promise.resolve()
 
   constructor(
     private readonly api: KeyGroupsApi,
@@ -57,56 +65,87 @@ export class KeyGroupsController {
     this.onChange(next)
   }
 
-  private async optimistic(next: KeyGroupsSnapshot, send: () => Promise<unknown>): Promise<boolean> {
-    this.set(next)
+  /** Runs `job` after every earlier job has finished, whether or not it failed. */
+  private enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(job, job)
+    this.queue = run.catch(() => undefined)
+    return run
+  }
+
+  /** Reloads from the server. Returns false on failure; the caller decides whether to report it. */
+  private async fetch(report: boolean): Promise<boolean> {
     try {
-      await send()
+      const response = await this.api.list()
+      this.set({ loaded: true, groups: sorted(response.groups), memberships: response.memberships })
       return true
     } catch (error) {
-      this.onError(error)
-      await this.load()
+      if (report) this.onError(error)
       return false
     }
   }
 
+  private optimistic(plan: (current: KeyGroupsSnapshot) => Plan | null): Promise<boolean> {
+    return this.enqueue(async () => {
+      const before = this.state
+      const step = plan(before)
+      if (step === null) return false
+      this.set(step.next)
+      try {
+        await step.send()
+        return true
+      } catch (error) {
+        this.onError(error)
+        if (!(await this.fetch(false))) this.set(before)
+        return false
+      }
+    })
+  }
+
   async load(): Promise<void> {
-    try {
-      const response = await this.api.list()
-      this.set({ loaded: true, groups: sorted(response.groups), memberships: response.memberships })
-    } catch (error) {
-      this.onError(error)
-    }
+    await this.enqueue(() => this.fetch(true))
   }
 
   /** Not optimistic: the id comes from the server. */
-  async create(name: string): Promise<KeyGroup | null> {
-    try {
-      const group = await this.api.create(name)
-      this.set({ ...this.state, groups: sorted([...this.state.groups, group]) })
-      return group
-    } catch (error) {
-      this.onError(error)
-      return null
-    }
+  create(name: string): Promise<KeyGroup | null> {
+    return this.enqueue(async () => {
+      try {
+        const group = await this.api.create(name)
+        this.set({ ...this.state, groups: sorted([...this.state.groups, group]) })
+        return group
+      } catch (error) {
+        this.onError(error)
+        return null
+      }
+    })
   }
 
   rename(id: string, name: string): Promise<boolean> {
-    return this.optimistic({ ...this.state, groups: this.state.groups.map(group => (group.id === id ? { ...group, name } : group)) }, () => this.api.rename(id, name))
+    return this.optimistic(s => ({
+      next: { ...s, groups: s.groups.map(group => (group.id === id ? { ...group, name } : group)) },
+      send: () => this.api.rename(id, name),
+    }))
   }
 
   /** The UI offers this only for an empty group; the server still answers 409 if a key arrived meanwhile, and the group comes back. */
   remove(id: string): Promise<boolean> {
-    return this.optimistic({ ...this.state, groups: this.state.groups.filter(group => group.id !== id) }, () => this.api.remove(id))
+    return this.optimistic(s => ({
+      next: { ...s, groups: s.groups.filter(group => group.id !== id) },
+      send: () => this.api.remove(id),
+    }))
   }
 
-  async move(id: string, delta: -1 | 1): Promise<boolean> {
-    const ids = moveGroupIds(this.state.groups, id, delta)
-    if (ids === null) return false
-    return this.optimistic({ ...this.state, groups: applyOrder(this.state.groups, ids) }, () => this.api.reorder(ids))
+  move(id: string, delta: -1 | 1): Promise<boolean> {
+    return this.optimistic(s => {
+      const ids = moveGroupIds(s.groups, id, delta)
+      return ids === null ? null : { next: { ...s, groups: applyOrder(s.groups, ids) }, send: () => this.api.reorder(ids) }
+    })
   }
 
   setMembership(keyId: string, groupId: string | null): Promise<boolean> {
-    return this.optimistic({ ...this.state, memberships: withMembership(this.state.memberships, keyId, groupId) }, () => this.api.setMembership(keyId, groupId))
+    return this.optimistic(s => ({
+      next: { ...s, memberships: withMembership(s.memberships, keyId, groupId) },
+      send: () => this.api.setMembership(keyId, groupId),
+    }))
   }
 
   async createAndMove(keyId: string, name: string): Promise<boolean> {
