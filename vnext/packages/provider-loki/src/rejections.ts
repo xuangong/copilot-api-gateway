@@ -17,6 +17,12 @@ const GENERIC_REJECTION = "invalid_body"
 // strands the session.
 const OVERFLOW_ESTIMATE_RATIO = 0.7
 const MAX_ERROR_BODY_BYTES = 65_536
+// Loki answers 400 with this type and exact message while its content safety
+// service is unavailable. It comes and goes (2026-11-14 failed every prompt
+// over 10,000 characters; 2026-12-06 accepted 10,500), so it is reported as a
+// transient overload that clients retry, not as a final rejection.
+const SAFETY_CHECK_TYPE = "content_filter_error"
+const SAFETY_CHECK_UNAVAILABLE = "Required content safety checks are currently unavailable."
 
 function rejectionCode(bytes: Uint8Array): { code: string; type: unknown } | undefined {
   try {
@@ -25,6 +31,39 @@ function rejectionCode(bytes: Uint8Array): { code: string; type: unknown } | und
   } catch {
     return undefined
   }
+}
+
+/**
+ * Turns Loki's "content safety checks are currently unavailable" 400 into the
+ * retryable error of the endpoint's protocol: Anthropic's 529 overloaded_error
+ * for Messages, a 503 server_error for Responses and Chat Completions. Any
+ * other response is returned with its original bytes.
+ */
+export async function lokiSafetyCheckUnavailable(response: Response, endpoint: "messages" | "responses" | "chat_completions"): Promise<Response> {
+  if (response.status !== 400) return response
+  if (Number(response.headers.get("content-length")) > MAX_ERROR_BODY_BYTES) return response
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  let error: { type?: unknown; message?: unknown; code?: unknown } | undefined
+  try {
+    error = (JSON.parse(new TextDecoder().decode(bytes)) as { error?: typeof error }).error
+  } catch {
+    error = undefined
+  }
+  if (error?.type !== SAFETY_CHECK_TYPE || error.message !== SAFETY_CHECK_UNAVAILABLE) {
+    return new Response(bytes, { status: response.status, statusText: response.statusText, headers: response.headers })
+  }
+
+  console.warn("[loki.safety_check_unavailable]", JSON.stringify({ endpoint }))
+  const headers = new Headers(response.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  headers.set("content-type", "application/json")
+  // The Anthropic and OpenAI SDKs obey this header over the status, so an upstream "false" must not survive.
+  headers.set("x-should-retry", "true")
+  const body = endpoint === "messages"
+    ? { type: "error", error: { type: "overloaded_error", message: SAFETY_CHECK_UNAVAILABLE } }
+    : { error: { type: "server_error", code: typeof error.code === "string" ? error.code : null, message: SAFETY_CHECK_UNAVAILABLE } }
+  return new Response(JSON.stringify(body), { status: endpoint === "messages" ? 529 : 503, headers })
 }
 
 /**

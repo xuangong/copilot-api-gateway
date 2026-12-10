@@ -11,7 +11,7 @@ import { readLokiState, usableLokiCredential, type LokiCredential } from "./stat
 import { LOKI_CONVERSATION_HEADERS, lokiConversationId } from "./conversation"
 import { lokiMessagesBetaHeader, normalizeLokiMessages } from "./messages"
 import { lokiRequestShape } from "./diagnostics"
-import { lokiMessagesRejection } from "./rejections"
+import { lokiMessagesRejection, lokiSafetyCheckUnavailable } from "./rejections"
 import { estimateMessagesInputTokens } from "./token-estimate"
 
 /** How long a live refresh keeps a name Loki has stopped listing. */
@@ -146,9 +146,12 @@ export class LokiProvider implements LlmModelProvider {
         incoming: lokiRequestShape(req.payload as Record<string, unknown>), outgoing: lokiRequestShape(payload),
       }))
     }
+    // The safety-check outage is mapped first: it is transient, so it must not be relabelled as an overflow.
+    // Its 529 is outside lokiMessagesRejection's 400/413 scope.
+    const unavailable = await lokiSafetyCheckUnavailable(response, req.endpoint)
     const result = req.endpoint === "messages"
-      ? await lokiMessagesRejection(response, payload, lokiContextWindow(this.models.get(payload.model)))
-      : response
+      ? await lokiMessagesRejection(unavailable, payload, lokiContextWindow(this.models.get(payload.model)))
+      : unavailable
     return { status: result.status, headers: result.headers, body: result.body }
   }
 }
