@@ -51,7 +51,7 @@ Every other response keeps its original bytes. That covers other 400s, other
 
 ## Tests (written first)
 
-All in `packages/provider-loki/src/__tests__/context-rejection.test.ts`:
+In `packages/provider-loki/src/__tests__/safety-check-unavailable.test.ts`. The existing `context-rejection.test.ts` stays unchanged:
 - Messages: the exact error becomes 529 `overloaded_error` with the original
   message and `x-should-retry: true`.
 - Responses and Chat Completions: the exact error becomes 503 `server_error`.

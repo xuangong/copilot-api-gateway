@@ -99,3 +99,24 @@ test("an oversized 400 body is relayed unread", async () => {
   const result = await read(await provider(() => new Response(body, { status: 400, headers: { "content-length": "70000" } })).fetch(request("messages")))
   expect(result).toMatchObject({ status: 400, text: body })
 })
+
+test("an unmatched 400 on Responses and Chat Completions keeps its status text and headers", async () => {
+  for (const endpoint of ["responses", "chat_completions"] as const) {
+    const body = JSON.stringify({ error: { type: "invalid_request_error", message: "Unsupported parameter." } })
+    const result = await provider(() => new Response(body, { status: 400, statusText: "Bad Request",
+      headers: { "content-type": "application/json; charset=utf-8", "x-request-id": "req_2" } })).fetch(request(endpoint))
+    expect(result.status).toBe(400)
+    expect(result.headers.get("content-type")).toBe("application/json; charset=utf-8")
+    expect(result.headers.get("x-request-id")).toBe("req_2")
+    expect(await new Response(result.body).text()).toBe(body)
+  }
+})
+
+test("a remapped response drops the upstream body's length and encoding headers", async () => {
+  const result = await read(await provider(() => new Response(JSON.stringify(SAFETY_UNAVAILABLE), { status: 400,
+    headers: { "content-type": "text/plain", "content-encoding": "gzip", "content-length": "88" } })).fetch(request("messages")))
+  expect(result.status).toBe(529)
+  expect(result.headers.get("content-encoding")).toBeNull()
+  expect(result.headers.get("content-length")).toBeNull()
+  expect(result.headers.get("content-type")).toBe("application/json")
+})
