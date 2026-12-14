@@ -46,6 +46,7 @@ const COPILOT_MODEL_PRICING: readonly PricingRule[] = [
   // (vnext/packages/provider-copilot/src/pricing.ts), which also records the
   // long-context bands and per-row provenance.
   ["gpt-6.1-sol", { input: 2, cache_read: 0.1, cache_write: 2.5, output: 10 }],
+  ["gpt-6.3-astra", { input: 8, cache_read: 0.4, cache_write: 10, output: 40 }],
   ["gpt-6-astra", { input: 10, cache_read: 1, cache_write: 12.5, output: 50 }],
   ["gpt-6-sol", { input: 2, cache_read: 0.2, cache_write: 2.5, output: 10 }],
   ["gpt-6-luna", { input: 0.1, cache_read: 0.01, cache_write: 0.125, output: 0.5 }],

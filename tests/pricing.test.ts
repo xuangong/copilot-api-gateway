@@ -68,6 +68,7 @@ describe("pricing lookup", () => {
     ["claude-fable-5.1-1m", { input: 10, cache_read: 0.25, cache_write: 12.5, output: 50 }],
     ["gpt-6.1-sol", { input: 2, cache_read: 0.1, cache_write: 2.5, output: 10 }],
     ["gpt-6-astra-2026-09-06", { input: 10, cache_read: 1, cache_write: 12.5, output: 50 }],
+    ["gpt-6.3-astra", { input: 8, cache_read: 0.4, cache_write: 10, output: 40 }],
     ["gpt-6-sol", { input: 2, cache_read: 0.2, cache_write: 2.5, output: 10 }],
     ["gpt-6-luna", { input: 0.1, cache_read: 0.01, cache_write: 0.125, output: 0.5 }],
     ["gpt-5.6-sol", { input: 4, cache_read: 0.4, cache_write: 5, output: 20 }],
