@@ -111,7 +111,7 @@ test("the public catalog contains the audited baseline and individually verified
     "Claude Opus 5", "Claude Opus 5.5", "Claude Sonnet 4", "Claude Sonnet 4.6", "Claude Sonnet 5", "Claude Sonnet 5.5",
     "GPT-5 mini", "GPT-5.3-Codex", "GPT-5.4", "GPT-5.4 mini", "GPT-5.4 nano",
     "GPT-5.5", "GPT-5.6 Luna", "GPT-5.6 Sol", "GPT-5.6 Terra",
-    "GPT-6 Astra", "GPT-6 Luna", "GPT-6 Sol", "GPT-6.1 Sol", "GPT-6.1 Terra", "GPT-6.2 Astra", "GPT-6.2 Sol", "GPT Image 2.5 Flare",
+    "GPT-6 Astra", "GPT-6 Luna", "GPT-6 Sol", "GPT-6.1 Sol", "GPT-6.1 Terra", "GPT-6.2 Astra", "GPT-6.2 Sol", "GPT-6.3 Astra", "GPT Image 2.5 Flare",
     "Gemini 3.5 Flash", "Gemini 3.6 Flash", "Gemini 3.7 Flash", "Gemini 3.8 Flash", "Gemini 4 Argon",
     "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 4 Neon", "MAI Code 2", "MAI Code 2 Flash",
     "Grok 4.5", "Grok 4.6", "Grok 4.7",
@@ -418,6 +418,18 @@ test("GPT-6.2 Astra bills its default band and records the >272K band", () => {
     { label: "Long context", contextThreshold: 272_000, pricing: { input: 16, input_cache_read: 0.8, input_cache_write: 20, output: 60 } },
   ])
   expect(pricingForCopilotModelKey("gpt-6.2-astra")).toEqual(pricing)
+})
+
+test("GPT-6.3 Astra bills its default band and records the >272K band", () => {
+  const pricing = { input: 8, input_cache_read: 0.4, input_cache_write: 10, output: 40 }
+  expect(catalogRow("GPT-6.3 Astra").tiers).toEqual([
+    { label: "Default", pricing },
+    { label: "Long context", contextThreshold: 272_000, pricing: { input: 16, input_cache_read: 0.8, input_cache_write: 20, output: 60 } },
+  ])
+  expect(pricingForCopilotPublicModelId("gpt-6.3-astra")).toEqual(pricing)
+  expect(pricingForCopilotModelKey("gpt-6.3-astra")).toEqual(pricing)
+  expect(pricingForCopilotModelKey("gpt-6.3-astra-2026-12-01")).toEqual(pricing)
+  expect(pricingForCopilotModelKey("gpt-6.3-astra-preview")).toBeNull()
 })
 
 test("GPT-6.2 Sol is a separate entry priced like GPT-6.1 Sol", () => {

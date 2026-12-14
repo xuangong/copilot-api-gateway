@@ -156,6 +156,17 @@ export const COPILOT_MODEL_PRICING: readonly CopilotModelPricing[] = [
       { label: "Long context", contextThreshold: 272_000, pricing: { input: 16, input_cache_read: 0.8, input_cache_write: 20, output: 60 } },
     ],
   },
+  // Verified against COPILOT_PRICING_SOURCE on 2026-12-14, and matches the
+  // token_prices in the live /models catalog. Currently priced the same as
+  // GPT-6.2 Astra; kept as its own entry so either can change alone.
+  {
+    displayName: "GPT-6.3 Astra",
+    match: "gpt-6.3-astra",
+    tiers: [
+      { label: "Default", pricing: { input: 8, input_cache_read: 0.4, input_cache_write: 10, output: 40 } },
+      { label: "Long context", contextThreshold: 272_000, pricing: { input: 16, input_cache_read: 0.8, input_cache_write: 20, output: 60 } },
+    ],
+  },
   // Verified against COPILOT_PRICING_SOURCE on 2026-11-06.
   {
     displayName: "GPT-6.1 Terra",
